@@ -225,6 +225,10 @@ static void test_builtin_tools(void) {
     fly_agent_tool_t tr = fly_tool_read_make(&env);
     fly_agent_tool_t te = fly_tool_edit_make(&env);
     fly_agent_tool_t tb = fly_tool_bash_make(&env);
+    fly_agent_tool_t ts = fly_tool_script_make(&env);
+    CHECK(tb.description != nullptr && strstr(tb.description, "timeout") != nullptr &&
+          strstr(tb.description, "120") != nullptr && strstr(tb.description, "detached") != nullptr);
+    CHECK(ts.description != nullptr && strstr(ts.description, "timeout") != nullptr);
 
     fly_tool_result_t res = {};
     /* write nested file */
@@ -262,6 +266,20 @@ static void test_builtin_tools(void) {
     CHECK(res.is_error && strstr(res.content[0].as.text.text, "timed out") != nullptr);
     CHECK(strstr(res.content[0].as.text.text, "partial") != nullptr);
     fly_tool_result_free(&res);
+
+    {
+        char sp[192];
+        snprintf(sp, sizeof(sp), "%s/hi.c", tmp);
+        FILE *sf = fopen(sp, "wb");
+        CHECK(sf != nullptr);
+        fputs("#include <stdio.h>\nint main(void){puts(\"{\\\"n\\\":1}\");return 0;}\n", sf);
+        fclose(sf);
+        CHECK(run_tool_helper(&ts, "{\"path\":\"hi.c\"}", &res) == FLY_OK);
+        CHECK(!res.is_error && strstr(res.content[0].as.text.text, "\"ok\":true") != nullptr &&
+              strstr(res.content[0].as.text.text, "\"json\"") != nullptr);
+        fly_tool_result_free(&res);
+        remove(sp);
+    }
 
 #ifdef __APPLE__
     /* Confined: may write in the project, but not to git hooks, fly's own folder or outside. macOS cannot nest sandboxes. */

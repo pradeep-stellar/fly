@@ -138,6 +138,7 @@ typedef struct fly_agent_hooks {
     );
     const char *(*missing_tool_error)(const fly_tool_call_t *tool_call, void *ctx);
     const char *(*get_api_key)(const char *provider, void *ctx);
+    void (*meter_line)(char *out, size_t cap, void *ctx); /* appended to the request only; not stored */
 } fly_agent_hooks_t;
 
 /* ------------------------------------------------------------------------- */

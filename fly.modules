@@ -4,6 +4,7 @@
 # Built-in v1 default tools
 tool_read       src/modules/tools/read.c
 tool_bash       src/modules/tools/bash.c
+tool_script     src/modules/tools/script.c
 tool_edit       src/modules/tools/edit.c
 tool_write      src/modules/tools/write.c
 tool_web        src/modules/tools/web.c

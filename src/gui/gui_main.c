@@ -1018,7 +1018,13 @@ int fly_gui_self_test(void) {
                 bool has_doc = rt_s1.project_doc_count >= 1 &&
                                rt_s1.system_prompt_buf &&
                                strstr(rt_s1.system_prompt_buf, "S1_TEST_MARKER") != nullptr &&
-                               strstr(rt_s1.system_prompt_buf, tdir) != nullptr;
+                               strstr(rt_s1.system_prompt_buf, tdir) != nullptr &&
+                               strstr(rt_s1.system_prompt_buf, "coding agent") != nullptr &&
+                               strstr(rt_s1.system_prompt_buf, "meter line") != nullptr &&
+                               strstr(rt_s1.system_prompt_buf, "Use file/shell tools") == nullptr;
+                char meter[256];
+                fly_runtime_format_meter(&rt_s1, meter, sizeof(meter));
+                has_doc = has_doc && strstr(meter, "[meter]") != nullptr && strstr(meter, "context") != nullptr;
                 fly_entry_record_t eu = {}, ea = {};
                 snprintf(eu.session_id, sizeof(eu.session_id), "%s", rt_s1.session.id);
                 eu.kind = FLY_ENTRY_MESSAGE; eu.role = FLY_ROLE_USER; eu.text_body = fly_heap_strdup("Remember alpha");
@@ -4966,7 +4972,7 @@ static void submit_prompt(gui_app_t *app, const char *raw) {
             "| `/queue <prompt>` | Queue a follow-up prompt while streaming |\n"
             "| `/stop` | Stop every running agent, including panes |\n"
             "| `!command` | Run a shell command here, without the model |\n"
-            "| `/compact` | Summarize older turns to reclaim context |\n"
+            "| `/compact` | Summarize older turns to reclaim context (also if the window would overflow) |\n"
             "| `/title [name]` | Auto-summarize or rename the current session |\n"
             "| `/favorites` | Browse starred responses (newest first) |\n"
             "| `/export [md\\|html\\|json\\|docx]` | Export session stream to file |\n"

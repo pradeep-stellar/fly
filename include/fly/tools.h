@@ -54,6 +54,11 @@ typedef struct fly_tool_env {
 /* Built-in v1 default coding tools (read, bash, edit, write, web_search, web_fetch). */
 fly_agent_tool_t fly_tool_read_make(fly_tool_env_t *env);
 fly_agent_tool_t fly_tool_bash_make(fly_tool_env_t *env);
+fly_agent_tool_t fly_tool_script_make(fly_tool_env_t *env);
+#ifdef __APPLE__
+const char *fly_tool_sandbox_profile(void);
+void        fly_tool_sandbox_dirs(const char *cwd, char *root, char *git, char *home);
+#endif
 fly_agent_tool_t fly_tool_edit_make(fly_tool_env_t *env);
 fly_agent_tool_t fly_tool_write_make(fly_tool_env_t *env);
 fly_agent_tool_t fly_tool_web_search_make(fly_tool_env_t *env);

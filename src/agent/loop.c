@@ -224,11 +224,34 @@ static fly_status_t stream_assistant_response(fly_agent_t *agent, fly_message_t 
         .messages = agent->messages,
         .messages_len = agent->messages_len,
     };
+    fly_message_t meter_msg = {};
+    fly_message_t *tmp_msgs = nullptr;
+    char meter[384];
+    meter[0] = '\0';
+    if (agent->config.hooks.meter_line != nullptr) {
+        agent->config.hooks.meter_line(meter, sizeof(meter), agent->config.hooks.ctx);
+    }
+    if (meter[0] != '\0' && fly_message_init_user_text(&meter_msg, meter, fly_now_ms()) == FLY_OK) {
+        tmp_msgs = malloc((agent->messages_len + 1u) * sizeof(*tmp_msgs));
+        if (tmp_msgs != nullptr) {
+            if (agent->messages_len > 0) {
+                memcpy(tmp_msgs, agent->messages, agent->messages_len * sizeof(*tmp_msgs));
+            }
+            tmp_msgs[agent->messages_len] = meter_msg;
+            tr.messages = tmp_msgs;
+            tr.messages_len = agent->messages_len + 1u;
+        } else {
+            fly_message_free(&meter_msg);
+            memset(&meter_msg, 0, sizeof(meter_msg));
+        }
+    }
 
     fly_status_t st = FLY_ERR_UNSUPPORTED;
     if (agent->config.stream_fn != nullptr) {
         st = agent->config.stream_fn(&agent->config.model, &tr, &opts, &agent->cancel, stream_sink_cb, &sink_state, agent->config.stream_ctx);
     }
+    free(tmp_msgs);
+    fly_message_free(&meter_msg);
 
     if (!sink_state.finished) {
         if (fly_cancel_is_cancelled(&agent->cancel) || st == FLY_ERR_ABORTED) {

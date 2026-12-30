@@ -66,9 +66,13 @@ static const char *rt_get_api_key(const char *provider, void *ctx) {
     return rt->api_key;
 }
 
+static void rt_meter_line(char *out, size_t cap, void *ctx) {
+    fly_runtime_format_meter((const fly_runtime_t *)ctx, out, cap);
+}
+
 static bool is_mutating_tool(const char *name) {
     if (name == nullptr) return false;
-    return strcmp(name, "bash") == 0 || strcmp(name, "write") == 0 || strcmp(name, "edit") == 0;
+    return strcmp(name, "bash") == 0 || strcmp(name, "script") == 0 || strcmp(name, "write") == 0 || strcmp(name, "edit") == 0;
 }
 
 bool fly_runtime_tool_pattern_match(const char *csv_patterns, const char *tool_name, const char *args_json) {
@@ -149,7 +153,8 @@ static bool config_allows(const fly_runtime_t *rt, const char *tool, const fly_j
 /* A command nobody was asked about runs confined: by default in ask and readonly mode, on request in auto mode. */
 static bool wants_sandbox(const fly_runtime_t *rt, const char *tool) {
 #ifdef __APPLE__
-    return strcmp(tool, "bash") == 0 && fly_toml_get_bool(&rt->config, rt->tool_mode == 0 ? "sandbox_auto" : "sandbox_allowed", rt->tool_mode != 0);
+    return (strcmp(tool, "bash") == 0 || strcmp(tool, "script") == 0) &&
+           fly_toml_get_bool(&rt->config, rt->tool_mode == 0 ? "sandbox_auto" : "sandbox_allowed", rt->tool_mode != 0);
 #else
     (void)rt; (void)tool;
     return false;
@@ -499,6 +504,7 @@ static void rt_trace_redact(char *buf, size_t len) {
 static void rt_event_listener(const fly_agent_event_t *ev, void *ctx) {
     fly_runtime_t *rt = (fly_runtime_t *)ctx;
     if (ev->kind == FLY_AGENT_EV_START) {
+        rt->prompt_started_ms = fly_now_ms();
         char mscope[96], trust_dec[16] = "unset";
         const char *ms = fly_runtime_memory_scope(rt, mscope, sizeof(mscope));
         if (rt->store) (void)fly_store_trust_get(rt->store, fly_runtime_trust_key(rt), trust_dec);
@@ -970,10 +976,11 @@ static fly_status_t tool_repo_map_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_
 
 static void rt_install_tools(fly_runtime_t *rt) {
     if (!rt || rt->opts.no_tools) return;
-    fly_agent_tool_t all[17];
+    fly_agent_tool_t all[18];
     size_t base_n = 0;
     all[base_n++] = fly_tool_read_make(&rt->tool_env);
     all[base_n++] = fly_tool_bash_make(&rt->tool_env);
+    all[base_n++] = fly_tool_script_make(&rt->tool_env);
     all[base_n++] = fly_tool_edit_make(&rt->tool_env);
     all[base_n++] = fly_tool_write_make(&rt->tool_env);
     all[base_n++] = fly_tool_glob_make(&rt->tool_env);
@@ -1247,6 +1254,7 @@ fly_status_t fly_runtime_init(fly_runtime_t *rt, const fly_runtime_opts_t *opts)
             .get_api_key = rt_get_api_key,
             .before_tool_call = rt_before_tool_call,
             .after_tool_call = rt_after_tool_call,
+            .meter_line = rt_meter_line,
         },
     };
     st = fly_agent_init(&rt->agent, &acfg);
@@ -1952,16 +1960,14 @@ void fly_runtime_rebuild_system_prompt(fly_runtime_t *rt) {
     fly_buf_init(&out);
     (void)fly_buf_append_cstr(
         &out,
-        "You are a helpful, general-purpose assistant running inside fly. "
-        "Answer general questions directly from your own knowledge without limiting responses to fly or its documentation. "
-        "Only call fly_docs when the user explicitly asks about the fly application itself "
+        "You are a coding agent running inside fly. A loop sends this conversation to you, "
+        "executes the tools you call, and appends their results. How you approach the task is yours to manage. "
+        "Answer general questions from your own knowledge. "
+        "Call fly_docs only when the user asks about the fly application itself "
         "(its commands, configuration, specs, GUI, or C extension API). "
-        "Use file/shell tools (read, edit, write, bash, glob, grep, ls) when working on code or local files, "
-        "and web_search/web_fetch when current or external web information is needed. "
-        "For complex data processing, AST inspection, regex, HTML scraping, CSV/YAML/XML/MessagePack, "
-        "compression, crypto, or image resizing, you can write a small C script using `#include \"fly/script.h\"` "
-        "(bundles tree-sitter C/Py/JS/JSON/TOML, PCRE2, lexbor, yyjson, yxml, libyaml, fly/csv.h, zstd, utf8proc, mpack, Monocypher, miniz, stb) "
-        "and run it via bash with `fly script <file.c> [args...]`."
+        "The script tool compiles and runs a C file that may include `fly/script.h` for parse, transform, and inspect work. "
+        "bash runs project commands such as git, compilers, and tests. "
+        "Before each model call you see a meter line with the turn number, context size, tokens, cost, and elapsed time."
     );
 
     bool real_cwd = (rt->cwd[0] != '\0' && strcmp(rt->cwd, "/") != 0);
@@ -2542,6 +2548,36 @@ uint64_t fly_runtime_estimate_context_tokens(const fly_runtime_t *rt) {
     return total;
 }
 
+void fly_runtime_format_meter(const fly_runtime_t *rt, char *out, size_t cap) {
+    if (out == nullptr || cap == 0) return;
+    out[0] = '\0';
+    if (rt == nullptr) return;
+    uint32_t turn = 1;
+    for (size_t i = 0; i < rt->agent.messages_len; i++) {
+        if (rt->agent.messages[i].role == FLY_ROLE_ASSISTANT) turn++;
+    }
+    uint64_t ctx = fly_runtime_estimate_context_tokens(rt);
+    uint64_t elapsed_ms = 0;
+    if (rt->prompt_started_ms > 0) {
+        uint64_t now = fly_now_ms();
+        if (now > rt->prompt_started_ms) elapsed_ms = now - rt->prompt_started_ms;
+    }
+    const fly_usage_t *u = &rt->session_usage;
+    if (u->cost.total > 0.0) {
+        snprintf(out, cap,
+                 "[meter] turn %u · context %llu tokens · in %llu (cache %llu) out %llu · cost $%.4f · %.1fs",
+                 turn, (unsigned long long)ctx, (unsigned long long)u->input,
+                 (unsigned long long)u->cache_read, (unsigned long long)u->output,
+                 u->cost.total, (double)elapsed_ms / 1000.0);
+    } else {
+        snprintf(out, cap,
+                 "[meter] turn %u · context %llu tokens · in %llu (cache %llu) out %llu · %.1fs",
+                 turn, (unsigned long long)ctx, (unsigned long long)u->input,
+                 (unsigned long long)u->cache_read, (unsigned long long)u->output,
+                 (double)elapsed_ms / 1000.0);
+    }
+}
+
 static int compact_sink_cb(const fly_assistant_event_t *ev, void *sink_ctx) {
     fly_buf_t *acc = (fly_buf_t *)sink_ctx;
     if (ev->kind == FLY_AEV_TEXT_DELTA && ev->delta != nullptr && acc->len < 8192u) {
@@ -2785,9 +2821,9 @@ fly_status_t fly_runtime_run_prompt_with_images(
         }
     }
 
-    /* Auto-compact when transcript exceeds 80% of the model context window. */
+    /* Compact only when the conversation would no longer fit the model window. */
     uint32_t ctx_win = rt->agent.config.model.context_window > 0 ? rt->agent.config.model.context_window : 200000u;
-    if (fly_runtime_estimate_context_tokens(rt) >= (uint64_t)((double)ctx_win * 0.80)) {
+    if (fly_runtime_estimate_context_tokens(rt) >= (uint64_t)ctx_win) {
         fly_cancel_reset(&rt->agent.cancel);
         if (fly_runtime_compact(rt, nullptr, 16000u, nullptr) == FLY_ERR_ABORTED) return FLY_ERR_ABORTED;
     }

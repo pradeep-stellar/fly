@@ -132,6 +132,7 @@ typedef struct fly_runtime {
     double                  trace_turn_cost;
     char                    trace_turn_status[16];
     uint8_t                 tool_mode; /* 0=auto, 1=ask, 2=readonly */
+    uint64_t                prompt_started_ms; /* AGENT_EV_START; meter elapsed time */
     int                   (*approve_tool_fn)(const fly_approval_req_t *req, void *ctx); /* fly_approval_t, plus FLY_APPROVE_SESSION */
     void                  (*tool_allowed_fn)(const char *tool_call_id, const char *why, void *ctx); /* why one ran unasked, or how */
     void                   *approve_tool_ctx; /* for both */
@@ -181,6 +182,7 @@ void                       fly_runtime_rebuild_system_prompt(fly_runtime_t *rt);
 void                       fly_runtime_refresh_tools(fly_runtime_t *rt);
 [[nodiscard]] fly_status_t fly_runtime_replay_session(fly_runtime_t *rt);
 [[nodiscard]] uint64_t     fly_runtime_estimate_context_tokens(const fly_runtime_t *rt);
+void                       fly_runtime_format_meter(const fly_runtime_t *rt, char *out, size_t cap);
 
 typedef struct fly_context_stats {
     uint64_t system_tokens;

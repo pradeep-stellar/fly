@@ -1,0 +1,6 @@
+{
+  "name": "fly",
+  "script": true,
+  "n": 1,
+  "tags": ["c23", "sdk"]
+}

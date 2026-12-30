@@ -1,0 +1,6 @@
+title = "fly examples"
+enabled = true
+
+[pkg]
+name = "fly"
+version = 1

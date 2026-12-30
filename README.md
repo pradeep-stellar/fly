@@ -143,6 +143,13 @@ Open `/config` inside the app (or press `Cmd+K` → Settings) to pick a provider
 # Inspect compiled modules and embedded build recipe
 ./build/fly --list-modules
 ./build/fly --build-info
+
+# Run the example fly/script.h programs (see examples/README.md)
+./build/fly script examples/json_keys.c
+./build/fly script examples/csv_cols.c
+./build/fly script examples/toml_get.c
+./build/fly script examples/c_funcs.c
+./build/fly script examples/html_ps.c
 ```
 
 See [`docs/commands.md`](docs/commands.md) for the complete list of CLI flags, GUI slash commands, and keyboard shortcuts.
@@ -214,7 +221,7 @@ make tsan                         # TSan
 | `src/core/` | CLI, docs index, module registry, extension API host, self-rebuild |
 | `tools/` | Pure-C23 build generators (`gen_manifest.c`, `gen_docs.c`) |
 | `vendor/` | Mbed TLS, SQLite, Clay, SDL3, FreeType, HarfBuzz, NanoSVG, `stb`, `miniz`, `yyjson`, `yxml`, `utf8proc`, `mpack`, `Monocypher`, `zstd`, `libyaml`, `PCRE2`, `tree-sitter`, `lexbor` |
-| `docs/` | [`commands.md`](docs/commands.md), [`config.md`](docs/config.md) |
+| `docs/` | [`commands.md`](docs/commands.md), [`config.md`](docs/config.md), [`design.md`](docs/design.md), [`remote.md`](docs/remote.md) |
 | `tests/` | Unit & end-to-end test suite (`test_m0.sh`–`test_m5.py`, `test_web.py`, `test_mcp.py`, `test_script_libs.c`) |
 | `bench/` | Benchmarks comparing `fly` against Pi ([`bench/README.md`](bench/README.md)) |
 
@@ -224,6 +231,7 @@ make tsan                         # TSan
 
 - [`docs/commands.md`](docs/commands.md) — CLI flags, slash commands, and keyboard shortcuts
 - [`docs/config.md`](docs/config.md) — `config.toml`, storage layout, built-in tools, and API key resolution
+- [`docs/design.md`](docs/design.md) — agent harness design, including FreeHand ideas considered and implemented
 - [`SPEC.md`](SPEC.md) — Headless C23 core specification & compile-time module architecture *(historical design doc)*
 - [`GUI_SPEC.md`](GUI_SPEC.md) — Clay + `SDL_GPU` + HarfBuzz/FreeType GUI specification *(historical design doc)*
 - [`AGENTS.md`](AGENTS.md) — Developer guide & critical gotchas for coding sessions

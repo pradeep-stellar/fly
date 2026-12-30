@@ -312,15 +312,27 @@ static fly_status_t tool_bash_exec(const fly_tool_exec_ctx_t *ctx, fly_tool_resu
     return st;
 }
 
+#ifdef __APPLE__
+const char *fly_tool_sandbox_profile(void) {
+    return k_sandbox;
+}
+
+void fly_tool_sandbox_dirs(const char *cwd, char *root, char *git, char *home) {
+    sandbox_dirs(cwd, root, git, home);
+}
+#endif
+
 fly_agent_tool_t fly_tool_bash_make(fly_tool_env_t *env) {
     return (fly_agent_tool_t){
         .name = "bash",
         .label = "Bash",
-        .description = "Execute a shell command in the workspace directory.",
+        .description = "Run a bash command in the workspace. Returns combined stdout+stderr and the exit code. "
+                       "timeout is seconds before the process group is killed (default 120). "
+                       "For a job that should keep running, start it detached, log to a file, and read the log later.",
         .parameters_json =
             "{\"type\":\"object\",\"required\":[\"command\"],\"properties\":{"
             "\"command\":{\"type\":\"string\",\"description\":\"Shell command to run\"},"
-            "\"timeout\":{\"type\":\"number\",\"minimum\":0.1}}}",
+            "\"timeout\":{\"type\":\"number\",\"minimum\":0.1,\"description\":\"Seconds before the command is killed; default 120\"}}}",
         .execute = tool_bash_exec,
         .tool_ctx = env,
     };
