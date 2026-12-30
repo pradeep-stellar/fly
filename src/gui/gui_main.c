@@ -4064,7 +4064,9 @@ static void drain_agent_events(gui_app_t *app) {
                             rr->sess_list = nullptr;
                             rr->sess_count = 0;
                             replay_remote_messages(app, rr->msgs, rr->msg_count);
+                            app->show_sidebar = true;
                             app->sidebar_tab = 2;
+                            app->focus = FOCUS_COMPOSER;
                             app->rem_xray_sid[0] = '\0';
                             app->xray_turn_idx = 0;
                             snprintf(app->status_msg, sizeof(app->status_msg), "Connected to %s", rr->name);
@@ -4089,7 +4091,13 @@ static void drain_agent_events(gui_app_t *app) {
                             app->remote_dirs_err[0] = '\0';
                             app->show_remote_dirs = true;
                         } else if (rr->op == 5) { /* new_session */
-                            app->remote_state = rr->state;
+                            if (rr->state.session_id[0])
+                                snprintf(app->remote_state.session_id, sizeof(app->remote_state.session_id), "%s", rr->state.session_id);
+                            if (rr->state.cwd[0])
+                                snprintf(app->remote_state.cwd, sizeof(app->remote_state.cwd), "%s", rr->state.cwd);
+                            snprintf(app->remote_state.workspace_id, sizeof(app->remote_state.workspace_id), "%s", rr->state.workspace_id);
+                            snprintf(app->remote_state.workspace_name, sizeof(app->remote_state.workspace_name), "%s", rr->state.workspace_name);
+                            app->remote_state.session_name[0] = '\0';
                             if (rr->sess_list) {
                                 free(app->remote_sessions);
                                 app->remote_sessions = rr->sess_list;
@@ -7041,7 +7049,11 @@ static void *remote_worker_main(void *arg) {
 }
 
 static void start_remote_op(gui_app_t *app, int op, const fly_remote_server_t *srv, const char *arg, bool show_hidden) {
-    if (!app || app->remote_busy) return;
+    if (!app) return;
+    if (app->remote_busy) {
+        snprintf(app->status_msg, sizeof(app->status_msg), "Remote is busy");
+        return;
+    }
     if ((op == 2 || op == 3 || op == 4 || op == 5 || op == 6 || op == 7) && !app->remote_conn) return;
     rem_job_t *j = calloc(1, sizeof(*j));
     if (!j) return;
@@ -10560,7 +10572,7 @@ static size_t sessions_sorted_order(const gui_app_t *app, size_t *out, size_t ca
     return n;
 }
 
-static void format_session_short_meta(const gui_app_t *app, const fly_session_record_t *sr, char *out, size_t cap) {
+static void format_session_short_meta(const gui_app_t *app, const fly_session_record_t *sr, char *out, size_t cap, bool remote) {
     if (!sr || cap == 0) { if (cap > 0) out[0] = '\0'; return; }
     uint64_t ts_ms = sr->created_at_ms > 0 ? sr->created_at_ms : sr->updated_at_ms;
     char when[32] = "";
@@ -10578,12 +10590,12 @@ static void format_session_short_meta(const gui_app_t *app, const fly_session_re
             strftime(when, sizeof(when), "%b %d", &ltm);
         }
     }
-    const char *cur_cwd = (app && app->remote_conn) ? app->remote_state.cwd : ((app && app->rt) ? app->rt->cwd : "");
+    const char *cur_cwd = (app && remote) ? app->remote_state.cwd : ((app && app->rt) ? app->rt->cwd : "");
     bool diff_dir = sr->cwd[0] != '\0' && cur_cwd[0] != '\0' && strcmp(sr->cwd, cur_cwd) != 0;
     const char *ws_name = nullptr;
     if (app && sr->workspace_id[0]) {
-        const fly_workspace_record_t *ws = app->remote_conn ? app->remote_workspaces : app->workspaces;
-        size_t wn = app->remote_conn ? app->remote_ws_count : app->workspace_count;
+        const fly_workspace_record_t *ws = remote ? app->remote_workspaces : app->workspaces;
+        size_t wn = remote ? app->remote_ws_count : app->workspace_count;
         for (size_t i = 0; ws && i < wn; i++) {
             if (strcmp(ws[i].id, sr->workspace_id) == 0) {
                 ws_name = ws[i].name;
@@ -10595,6 +10607,101 @@ static void format_session_short_meta(const gui_app_t *app, const fly_session_re
     else if (diff_dir) snprintf(out, cap, "%s · %s", when, path_basename_or_root(sr->cwd));
     else if (when[0]) snprintf(out, cap, "%s", when);
     else snprintf(out, cap, "%s", path_basename_or_root(sr->cwd));
+}
+
+#define SESS_HDR_H 24.0f
+#define SESS_ITEM_CAP 640
+enum { SESS_IT_HDR = 0, SESS_IT_LOCAL, SESS_IT_REMOTE };
+
+typedef struct sess_side_item {
+    uint8_t  kind;
+    uint8_t  host; /* remote index; 255 = Local header */
+    uint16_t idx;
+} sess_side_item_t;
+
+static const char *remote_host_label(const fly_remote_server_t *rs) {
+    if (!rs) return "";
+    const char *h = rs->host[0] ? rs->host : rs->name;
+    const char *at = strchr(h, '@');
+    return (at && at[1]) ? at + 1 : h;
+}
+
+static size_t sessions_sidebar_items(const gui_app_t *app, sess_side_item_t *out, size_t cap) {
+    if (!app || !out || cap == 0) return 0;
+    size_t n = 0;
+    bool grouped = app->rt && app->rt->remote_count > 0 && app->rt->remotes;
+    size_t order[512];
+    size_t ln = sessions_sorted_order(app, order, 512);
+    if (grouped && n < cap) out[n++] = (sess_side_item_t){ .kind = SESS_IT_HDR, .host = 255 };
+    for (size_t i = 0; i < ln && n < cap; i++) {
+        out[n++] = (sess_side_item_t){ .kind = SESS_IT_LOCAL, .idx = (uint16_t)order[i] };
+    }
+    if (!grouped) return n;
+    size_t rn = app->rt->remote_count < 16 ? app->rt->remote_count : 16;
+    for (size_t ri = 0; ri < rn && n < cap; ri++) {
+        out[n++] = (sess_side_item_t){ .kind = SESS_IT_HDR, .host = (uint8_t)ri };
+        bool active = app->remote_conn && strcmp(app->remote_active_name, app->rt->remotes[ri].name) == 0;
+        if (!active) continue;
+        size_t sc = app->remote_session_count < 512 ? app->remote_session_count : 512;
+        for (size_t si = 0; si < sc && n < cap; si++) {
+            out[n++] = (sess_side_item_t){ .kind = SESS_IT_REMOTE, .host = (uint8_t)ri, .idx = (uint16_t)si };
+        }
+    }
+    return n;
+}
+
+static float sess_item_h(const sess_side_item_t *it) {
+    return (it && it->kind == SESS_IT_HDR) ? SESS_HDR_H : SESS_ROW_H;
+}
+
+static void emit_session_row(gui_app_t *app, const fly_session_record_t *sr, uint32_t row_id,
+                             float row_w, bool active, bool remote) {
+    const gui_theme_t *th = &app->th;
+    const char *title = sr->name[0] ? sr->name : "Untitled session";
+    char meta[160];
+    format_session_short_meta(app, sr, meta, sizeof(meta), remote);
+    CLAY({
+        .id = CLAY_IDI("SessionRow", row_id),
+        .layout = {
+            .layoutDirection = CLAY_TOP_TO_BOTTOM,
+            .sizing = { CLAY_SIZING_FIXED(row_w), CLAY_SIZING_FIXED(SESS_ROW_H) },
+            .padding = { 8, 10, 5, 5 },
+            .childGap = 2,
+            .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+        },
+        .backgroundColor = active ? th->card_hi : (Clay_Hovered() ? th->card : (Clay_Color){ 0, 0, 0, 0 }),
+        .cornerRadius = CLAY_CORNER_RADIUS(7),
+    }) {
+        CLAY({
+            .layout = {
+                .layoutDirection = CLAY_LEFT_TO_RIGHT,
+                .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                .childGap = 6,
+                .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
+            },
+        }) {
+            CLAY_TEXT(fit_text(app, title, active ? FLY_FONT_UI_BOLD : FLY_FONT_UI, 13,
+                               row_w - (sr->parent_session_id[0] ? 54.0f : (active ? 30.0f : 18.0f)), false),
+                      CLAY_TEXT_CONFIG({ .fontId = active ? FLY_FONT_UI_BOLD : FLY_FONT_UI, .fontSize = 13,
+                                         .wrapMode = CLAY_TEXT_WRAP_NONE, .textColor = th->text_hi }));
+            CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
+            if (sr->parent_session_id[0] != '\0') {
+                CLAY_TEXT(CLAY_STRING("fork"),
+                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = th->text_dim }));
+            }
+            if (active || (!remote && bg_find_slot_by_sid(app, sr->id) >= 0)) {
+                bool bg_run = !remote && bg_find_slot_by_sid(app, sr->id) >= 0;
+                CLAY({
+                    .layout = { .sizing = { CLAY_SIZING_FIXED(6), CLAY_SIZING_FIXED(6) } },
+                    .backgroundColor = bg_run ? th->amber : th->accent,
+                    .cornerRadius = CLAY_CORNER_RADIUS(3),
+                }) {}
+            }
+        }
+        CLAY_TEXT(fit_text(app, meta, FLY_FONT_UI, 11, row_w - 18.0f, false),
+                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 11,
+                                     .wrapMode = CLAY_TEXT_WRAP_NONE, .textColor = th->text_dim }));
+    }
 }
 
 static void emit_sessions_sidebar(gui_app_t *app, float w, float body_h) {
@@ -10706,9 +10813,11 @@ static void emit_sessions_sidebar(gui_app_t *app, float w, float body_h) {
             }
         }
     }
-    const fly_session_record_t *s_src = app->remote_conn ? app->remote_sessions : app->sessions;
-    size_t s_cnt = app->remote_conn ? app->remote_session_count : app->session_count;
-    const char *s_act_id = app->remote_conn ? app->remote_state.session_id : active_id;
+    sess_side_item_t items[SESS_ITEM_CAP];
+    size_t total = sessions_sidebar_items(app, items, SESS_ITEM_CAP);
+    size_t s_cnt = 0;
+    for (size_t i = 0; i < total; i++) if (items[i].kind != SESS_IT_HDR) s_cnt++;
+    bool grouped = app->rt && app->rt->remote_count > 0;
     CLAY({
         .layout = {
             .layoutDirection = CLAY_LEFT_TO_RIGHT,
@@ -10718,8 +10827,7 @@ static void emit_sessions_sidebar(gui_app_t *app, float w, float body_h) {
         },
     }) {
         char cbuf[48];
-        if (app->remote_conn) snprintf(cbuf, sizeof(cbuf), "Remote Sessions (%zu)", s_cnt);
-        else snprintf(cbuf, sizeof(cbuf), "Sessions (%zu)", s_cnt);
+        snprintf(cbuf, sizeof(cbuf), "Sessions (%zu)", s_cnt);
         CLAY_TEXT(str_arena_cstr(&app->sarena, cbuf),
                   CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 11, .textColor = th->text_dim }));
         CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
@@ -10732,27 +10840,28 @@ static void emit_sessions_sidebar(gui_app_t *app, float w, float body_h) {
             emit_ui_icon(app, FLY_ICON_PLUS, 12.0f, Clay_Hovered() ? th->text_hi : th->text_dim);
         }
     }
-    if (s_cnt == 0) {
+    if (s_cnt == 0 && !grouped) {
         app->sessions_first = app->sessions_end = 0;
         CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .padding = { 8, 8, 6, 4 } } }) {
-            const char *hint = app->remote_conn ? "No remote sessions yet. Click + to start one." : "No saved sessions yet. Click + New session to start one.";
+            const char *hint = "No saved sessions yet. Click + New session to start one.";
             emit_wrapped_text(app, hint, strlen(hint), FLY_FONT_UI, 12, w - 16.0f, th->text_dim);
         }
         return;
     }
-    size_t order[512];
-    size_t total = 0;
-    if (app->remote_conn) {
-        total = s_cnt < 512 ? s_cnt : 512;
-        for (size_t i = 0; i < total; i++) order[i] = i;
-    } else {
-        total = sessions_sorted_order(app, order, 512);
-    }
     Clay_ScrollContainerData sc = Clay_GetScrollContainerData(CLAY_ID("SessionsList"));
     float top = sc.found && sc.scrollPosition ? fmaxf(0.0f, -sc.scrollPosition->y) : 0.0f;
-    size_t first = (size_t)(top / SESS_ROW_H), end = first + (size_t)(body_h / SESS_ROW_H) + 2;
-    if (end > total) end = total;
+    float view_h = body_h;
+    float y = 0.0f, before = 0.0f, after = 0.0f;
+    size_t first = total, end = total;
+    for (size_t i = 0; i < total; i++) {
+        float h = sess_item_h(&items[i]);
+        if (y + h > top && first == total) first = i;
+        if (y < top + view_h + SESS_ROW_H) end = i + 1;
+        y += h;
+    }
     if (first > end) first = end;
+    for (size_t i = 0; i < first; i++) before += sess_item_h(&items[i]);
+    for (size_t i = end; i < total; i++) after += sess_item_h(&items[i]);
     app->sessions_first = first;
     app->sessions_end = end;
     CLAY({
@@ -10760,63 +10869,63 @@ static void emit_sessions_sidebar(gui_app_t *app, float w, float body_h) {
         .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_GROW(0) }, .padding = { .right = 10 } },
         .clip = { .vertical = true, .childOffset = Clay_GetScrollOffset() },
     }) {
-        if (first > 0) CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED((float)first * SESS_ROW_H) } } }) {}
+        if (before > 0.0f) CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(before) } } }) {}
         float row_w = fmaxf(0.0f, w - 10.0f);
+        if (s_cnt == 0 && grouped) {
+            CLAY({ .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .padding = { 8, 8, 6, 4 } } }) {
+                const char *hint = "No saved sessions yet. Click + New session to start one.";
+                emit_wrapped_text(app, hint, strlen(hint), FLY_FONT_UI, 12, w - 16.0f, th->text_dim);
+            }
+        }
         for (size_t i = first; i < end; i++) {
-            const fly_session_record_t *sr = &s_src[order[i]];
-            bool active = s_act_id[0] != '\0' && strcmp(sr->id, s_act_id) == 0;
-            const char *title = sr->name[0] ? sr->name : "Untitled session";
-            char meta[160];
-            format_session_short_meta(app, sr, meta, sizeof(meta));
-            CLAY({
-                .id = CLAY_IDI("SessionRow", (uint32_t)i),
-                .layout = {
-                    .layoutDirection = CLAY_TOP_TO_BOTTOM,
-                    .sizing = { CLAY_SIZING_FIXED(row_w), CLAY_SIZING_FIXED(SESS_ROW_H) },
-                    .padding = { 8, 10, 5, 5 },
-                    .childGap = 2,
-                    .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
-                },
-                .backgroundColor = active ? th->card_hi : (Clay_Hovered() ? th->card : (Clay_Color){ 0, 0, 0, 0 }),
-                .cornerRadius = CLAY_CORNER_RADIUS(7),
-            }) {
+            const sess_side_item_t *it = &items[i];
+            if (it->kind == SESS_IT_HDR) {
+                bool local_hdr = it->host == 255;
+                bool host_on = !local_hdr && app->remote_conn && app->rt &&
+                               it->host < app->rt->remote_count &&
+                               strcmp(app->remote_active_name, app->rt->remotes[it->host].name) == 0;
+                const char *label = local_hdr ? "Local" : remote_host_label(&app->rt->remotes[it->host]);
                 CLAY({
+                    .id = CLAY_IDI("SessHostHdr", local_hdr ? 0 : (uint32_t)it->host + 1u),
                     .layout = {
                         .layoutDirection = CLAY_LEFT_TO_RIGHT,
-                        .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIT(0) },
+                        .sizing = { CLAY_SIZING_FIXED(row_w), CLAY_SIZING_FIXED(SESS_HDR_H) },
+                        .padding = { 8, 8, 0, 0 },
                         .childGap = 6,
                         .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
                     },
+                    .backgroundColor = (!local_hdr && Clay_Hovered()) ? th->card : (Clay_Color){ 0, 0, 0, 0 },
+                    .cornerRadius = CLAY_CORNER_RADIUS(5),
                 }) {
-                    CLAY_TEXT(fit_text(app, title, active ? FLY_FONT_UI_BOLD : FLY_FONT_UI, 13,
-                                       row_w - (sr->parent_session_id[0] ? 54.0f : (active ? 30.0f : 18.0f)), false),
-                              CLAY_TEXT_CONFIG({ .fontId = active ? FLY_FONT_UI_BOLD : FLY_FONT_UI, .fontSize = 13,
-                                                 .wrapMode = CLAY_TEXT_WRAP_NONE, .textColor = th->text_hi }));
-                    CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(1) } } }) {}
-                    if (sr->parent_session_id[0] != '\0') {
-                        CLAY_TEXT(CLAY_STRING("fork"),
-                                  CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_MONO, .fontSize = 10, .textColor = th->text_dim }));
-                    }
-                    if (active || bg_find_slot_by_sid(app, sr->id) >= 0) {
-                        bool bg_run = bg_find_slot_by_sid(app, sr->id) >= 0;
-                        CLAY({
-                            .layout = { .sizing = { CLAY_SIZING_FIXED(6), CLAY_SIZING_FIXED(6) } },
-                            .backgroundColor = bg_run ? th->amber : th->accent,
-                            .cornerRadius = CLAY_CORNER_RADIUS(3),
-                        }) {}
-                    }
+                    CLAY({
+                        .layout = { .sizing = { CLAY_SIZING_FIXED(6), CLAY_SIZING_FIXED(6) } },
+                        .backgroundColor = host_on ? th->green : th->text_dim,
+                        .cornerRadius = CLAY_CORNER_RADIUS(3),
+                    }) {}
+                    CLAY_TEXT(fit_text(app, label, FLY_FONT_UI_BOLD, 11, row_w - 28.0f, false),
+                              CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI_BOLD, .fontSize = 11,
+                                                 .wrapMode = CLAY_TEXT_WRAP_NONE,
+                                                 .textColor = host_on ? th->text_hi : th->text_dim }));
                 }
-                CLAY_TEXT(fit_text(app, meta, FLY_FONT_UI, 11, row_w - 18.0f, false),
-                          CLAY_TEXT_CONFIG({ .fontId = FLY_FONT_UI, .fontSize = 11,
-                                             .wrapMode = CLAY_TEXT_WRAP_NONE, .textColor = th->text_dim }));
+                continue;
             }
+            const fly_session_record_t *sr = (it->kind == SESS_IT_REMOTE) ? &app->remote_sessions[it->idx] : &app->sessions[it->idx];
+            bool remote = it->kind == SESS_IT_REMOTE;
+            const char *act = remote ? app->remote_state.session_id : active_id;
+            bool active = act[0] != '\0' && strcmp(sr->id, act) == 0 && (remote ? app->remote_conn != nullptr : app->remote_conn == nullptr);
+            emit_session_row(app, sr, (uint32_t)i, row_w, active, remote);
         }
-        if (end < total) CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED((float)(total - end) * SESS_ROW_H) } } }) {}
+        if (after > 0.0f) CLAY({ .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(after) } } }) {}
     }
 }
 
 static bool sessions_sidebar_click(gui_app_t *app) {
     if (!app->show_sidebar || app->sidebar_tab != 2) return false;
+    if (Clay_PointerOver(CLAY_ID("NewSessionBtn"))) {
+        if (app->remote_conn != nullptr) start_remote_op(app, 5, nullptr, nullptr, false);
+        else submit_prompt(app, "/new");
+        return true;
+    }
     if (Clay_PointerOver(CLAY_ID("RemOpenCfg"))) {
         app->show_drawer = true;
         app->drawer_mode = 3;
@@ -10857,22 +10966,24 @@ static bool sessions_sidebar_click(gui_app_t *app) {
         return true;
     }
     if (!Clay_PointerOver(CLAY_ID("SessionsList"))) return false;
-    if (app->remote_conn != nullptr) {
-        size_t total = app->remote_session_count < 512 ? app->remote_session_count : 512;
-        for (size_t i = app->sessions_first; i < app->sessions_end && i < total; i++) {
-            if (!Clay_PointerOver(CLAY_IDI("SessionRow", (uint32_t)i))) continue;
-            start_remote_op(app, 6, nullptr, app->remote_sessions[i].id, false);
-            app->show_favorites = false;
-            app->drawer_max = false;
+    sess_side_item_t items[SESS_ITEM_CAP];
+    size_t total = sessions_sidebar_items(app, items, SESS_ITEM_CAP);
+    for (size_t i = app->sessions_first; i < app->sessions_end && i < total; i++) {
+        const sess_side_item_t *it = &items[i];
+        if (it->kind == SESS_IT_HDR) {
+            if (it->host == 255 || !app->rt || it->host >= app->rt->remote_count) continue;
+            if (!Clay_PointerOver(CLAY_IDI("SessHostHdr", (uint32_t)it->host + 1u))) continue;
+            bool active = app->remote_conn && strcmp(app->remote_active_name, app->rt->remotes[it->host].name) == 0;
+            if (!active) start_remote_op(app, 1, &app->rt->remotes[it->host], nullptr, false);
             return true;
         }
-        return false;
-    }
-    size_t order[512];
-    size_t total = sessions_sorted_order(app, order, 512);
-    for (size_t i = app->sessions_first; i < app->sessions_end && i < total; i++) {
         if (!Clay_PointerOver(CLAY_IDI("SessionRow", (uint32_t)i))) continue;
-        open_session_in_ui(app, app->sessions[order[i]].id);
+        if (it->kind == SESS_IT_REMOTE) {
+            start_remote_op(app, 6, nullptr, app->remote_sessions[it->idx].id, false);
+        } else {
+            if (app->remote_conn) remote_disconnect_active(app);
+            open_session_in_ui(app, app->sessions[it->idx].id);
+        }
         app->show_favorites = false;
         app->drawer_max = false;
         return true;
@@ -13331,6 +13442,31 @@ static bool selftest_window(void) {
                        Clay_GetElementData(CLAY_IDI("SessionRow", 1)).found;
         if (!sess_ok) printf("  window      sessions tab FAILED\n");
         ok = ok && sess_ok;
+        fly_remote_server_t grems[2] = {};
+        snprintf(grems[0].name, sizeof(grems[0].name), "box-a");
+        snprintf(grems[0].host, sizeof(grems[0].host), "u@alpha.test");
+        snprintf(grems[1].name, sizeof(grems[1].name), "box-b");
+        snprintf(grems[1].host, sizeof(grems[1].host), "beta.test");
+        fly_remote_server_t *saved_rems = rt.remotes;
+        size_t saved_rc = rt.remote_count;
+        rt.remotes = grems;
+        rt.remote_count = 2;
+        sess_side_item_t gitems[16];
+        size_t gn = sessions_sidebar_items(app, gitems, 16);
+        (void)layout_frame(app, &unsettled);
+        bool grp_ok = strcmp(remote_host_label(&grems[0]), "alpha.test") == 0 &&
+                      strcmp(remote_host_label(&grems[1]), "beta.test") == 0 &&
+                      gn == 5 && gitems[0].kind == SESS_IT_HDR && gitems[0].host == 255 &&
+                      gitems[1].kind == SESS_IT_LOCAL && gitems[2].kind == SESS_IT_LOCAL &&
+                      gitems[3].kind == SESS_IT_HDR && gitems[3].host == 0 &&
+                      gitems[4].kind == SESS_IT_HDR && gitems[4].host == 1 &&
+                      Clay_GetElementData(CLAY_IDI("SessHostHdr", 0)).found &&
+                      Clay_GetElementData(CLAY_IDI("SessHostHdr", 1)).found &&
+                      Clay_GetElementData(CLAY_IDI("SessHostHdr", 2)).found;
+        if (!grp_ok) printf("  window      remote sessions grouped by hostname FAILED\n");
+        ok = ok && grp_ok;
+        rt.remotes = saved_rems;
+        rt.remote_count = saved_rc;
         app->workspaces = saved_ws;
         app->workspace_count = saved_wc;
         app->sessions = saved_sess;
@@ -14535,13 +14671,14 @@ int fly_mode_gui_run(fly_runtime_t *rt) {
                                 break;
                             }
                         } else if (app.show_sidebar && app.sidebar_tab == 2 && Clay_PointerOver(CLAY_ID("SessionsList"))) {
-                            size_t order[512];
-                            size_t total = sessions_sorted_order(&app, order, 512);
+                            sess_side_item_t items[SESS_ITEM_CAP];
+                            size_t total = sessions_sidebar_items(&app, items, SESS_ITEM_CAP);
                             for (size_t i = app.sessions_first; i < app.sessions_end && i < total; i++) {
+                                if (items[i].kind != SESS_IT_LOCAL) continue;
                                 if (!Clay_PointerOver(CLAY_IDI("SessionRow", (uint32_t)i))) continue;
                                 app.show_sess_ctx = true;
                                 app.show_ctx_menu = false;
-                                snprintf(app.sess_ctx_id, sizeof(app.sess_ctx_id), "%s", app.sessions[order[i]].id);
+                                snprintf(app.sess_ctx_id, sizeof(app.sess_ctx_id), "%s", app.sessions[items[i].idx].id);
                                 app.sess_ctx_x = mx;
                                 app.sess_ctx_y = my;
                                 break;

@@ -176,7 +176,7 @@ static fly_status_t connect_tcp(const fly_url_t *u, fly_cancel_t *cancel, uint32
     struct addrinfo *res = nullptr;
     int grc = getaddrinfo(u->host, port_str, &hints, &res);
     if (grc != 0) {
-        if (err_buf != nullptr && err_size > 0) snprintf(err_buf, err_size, "DNS lookup failed: %s", gai_strerror(grc));
+        if (err_buf != nullptr && err_size > 0) snprintf(err_buf, err_size, "DNS lookup failed for %s: %s", u->host, gai_strerror(grc));
         return FLY_ERR_IO;
     }
 

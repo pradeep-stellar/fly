@@ -40,20 +40,17 @@
           pname = "fly";
           version = "0.1.0";
           src = self;
-          nativeBuildInputs = [ pkgs.clang pkgs.gnumake ] ++ pkgs.lib.optional (ftlc != null) ftlc;
+          nativeBuildInputs = [ pkgs.clang pkgs.gnumake ];
           enableParallelBuilding = false;
           buildPhase = ''
             runHook preBuild
-            make build-only
+            # ftlc Linux binaries are static, and static glibc cannot load NSS, so DNS fails.
+            make build-only FLY_CC=clang
             runHook postBuild
           '';
           installPhase = ''
             runHook preInstall
-            if [ -x build/ftlc/fly ]; then
-              install -Dm755 build/ftlc/fly "$out/bin/fly"
-            else
-              install -Dm755 build/fly "$out/bin/fly"
-            fi
+            install -Dm755 build/fly "$out/bin/fly"
             runHook postInstall
           '';
           meta = {

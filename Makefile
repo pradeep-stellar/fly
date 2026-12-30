@@ -440,6 +440,12 @@ $(GUI_BIN): mbedtls sqlite gui-deps $(SCRIPT_LIB) $(GUI_OBJS) $(GUI_MACOS_MENU_O
 		"$(TLS_OBJ)" "$(MBEDTLS_LIB)" "$(STORE_OBJ)" "$(SQLITE_OBJ)" "$(SCRIPT_LIB)" \
 		"$(GUI_SDL_LIB)" "$(GUI_HB_LIB)" "$(GUI_FT_LIB)" $(GUI_LDFLAGS) -o "$(GUI_BIN)"
 
+# GUI is clang-only (SDL, HarfBuzz, ObjC). Keep it on build/ even when FLY_CC=ftlc.
+GUI_BUILD_DIR := $(SOURCE_ROOT)/build
+ifneq ($(BUILD_DIR),$(GUI_BUILD_DIR))
+gui gui-test gui-bench:
+	$(MAKE) FLY_CC=clang BUILD_DIR="$(GUI_BUILD_DIR)" $@
+else
 gui: manifest $(GUI_BIN)
 
 gui-test: gui
@@ -447,6 +453,7 @@ gui-test: gui
 
 gui-bench: gui
 	"$(GUI_BIN)" --gui-bench
+endif
 
 APP_BUNDLE := $(SOURCE_ROOT)/build/fly.app
 ICONSET    := $(SOURCE_ROOT)/build/fly.iconset

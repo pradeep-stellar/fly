@@ -31,12 +31,12 @@ This uses **Option A (single persistent RPC session per server)**: one long-live
 ## Quick Start
 
 ### 1. Prerequisites on the remote host
-1. `fly` is installed on the remote machine (either on the non-interactive SSH `PATH`, or note its full path like `/usr/local/bin/fly`).
+1. `fly` is installed on the remote machine (either on the non-interactive SSH `PATH`, or note its full path like `/usr/local/bin/fly`). Use a dynamically linked `clang` build. Static `ftlc` Linux binaries cannot resolve API hostnames (`DNS lookup failed`).
 2. Passwordless SSH key auth works non-interactively (`BatchMode=yes` cannot prompt for passwords or passphrases):
    ```sh
    ssh user@devbox fly --version
    ```
-3. API keys and any MCP/provider configuration are set on the remote host (env vars, remote `~/.fly/config.toml`, or remote `~/.fly/fly.db`).
+3. API keys and any MCP/provider configuration are set on the remote host (env vars, remote `~/.fly/config.toml`, or remote `~/.fly/fly.db`). The remote process does not inherit the local GUI model settings.
 
 ### 2. Add and connect from the GUI
 1. Open **Settings → Remote** (run `/remote`, or click **`+ SSH`** next to **Workspaces** in the left sidebar).
@@ -47,7 +47,7 @@ This uses **Option A (single persistent RPC session per server)**: one long-live
    - **Remote fly binary:** optional path (defaults to `fly`)
 3. Click **`+ Add`** (or press `Enter`). Entries are written atomically to `~/.fly/config.toml`.
 4. Click **`Test`** to verify SSH login + `fly --mode rpc` handshake (`get_state`).
-5. Click **`Connect`**. The left sidebar **Workspaces** section shows a green status dot, the active remote path, remote workspaces, **`Browse folder`**, and **`Disconnect`**.
+5. Click **`Connect`**. The left sidebar opens on **Sessions**, the composer takes focus, and **Workspaces** shows a green status dot, the active remote path, remote workspaces, **`Browse folder`**, and **`Disconnect`**.
 
 ### 3. Switch remote folders / workspaces
 - **Saved remote workspaces:** click any row under **Workspaces** to send `workspace_open { id }` and switch in place.
@@ -55,7 +55,7 @@ This uses **Option A (single persistent RPC session per server)**: one long-live
 - On every `set_cwd` / `workspace_open`, the remote `fly` verifies the directory via `realpath()` + `stat()`, updates workspace association, checks remote `project_trust`, rebuilds the system prompt (`AGENTS.md`, memory scope), and calls `fly_runtime_mcp_reload()`.
 
 ### 4. Stream prompts and stop mid-stream
-- Once connected, the left sidebar **Sessions** tab lists remote sessions from `list_sessions`. Click a row to `switch_session` and replay `get_messages`. **+ New session**, `/new`, and `Cmd+N` create a remote session.
+- The left sidebar **Sessions** tab groups rows by host: **Local**, then each configured remote under its hostname. Click a remote hostname to connect. Once connected, that host lists sessions from `list_sessions`; click a row to `switch_session` and replay `get_messages`. **+**, `/new`, and `Cmd+N` create a remote session. Click the composer first if Settings still has keyboard focus.
 - Typing in the composer and hitting **Send** sends `{"type":"prompt","message":"..."}` over SSH instead of invoking your local runtime.
 - Text deltas, thinking deltas, tool start/update/end pills, and errors stream live into the chat window.
 - When the remote turn finishes (or fails / disconnects), `agent_settled` ends streaming and re-parses completed Markdown, code blocks, diffs, and SVGs.
