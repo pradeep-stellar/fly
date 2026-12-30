@@ -26,6 +26,14 @@ def make_sse_server(responses: list[bytes]):
             idx = state["idx"]
             state["idx"] += 1
             body = responses[idx] if idx < len(responses) else responses[-1]
+            if isinstance(body, tuple):
+                status, ctype, payload = body
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(body)))
@@ -93,6 +101,9 @@ def main() -> int:
                 capture_output=True, text=True, check=True, env=env,
             )
             assert p1.stdout.strip() == "hello from fly print", repr(p1.stdout)
+            assert "[meter] call 1" in state["bodies"][0], state["bodies"][0]
+            assert "context " in state["bodies"][0] and "turn in " in state["bodies"][0] and "session in " in state["bodies"][0]
+            assert "%)" in state["bodies"][0], state["bodies"][0]
 
             print("[M4] 2. --mode json (delta-only updates, tool exec, U+2028, agent_settled)")
             p2 = subprocess.run(
@@ -100,6 +111,14 @@ def main() -> int:
                 capture_output=True, check=True, env=env,
             )
             assert target_file.read_text(encoding="utf-8") == "created-by-json-mode"
+            # Meter increments per model call inside one user turn (tool step -> second call) and stays off the saved history.
+            assert "[meter] call 1" in state["bodies"][1]
+            assert "[meter] call 2" in state["bodies"][2]
+            import sqlite3
+            con = sqlite3.connect(str(db_path))
+            rows = con.execute("select text_body, payload from entries").fetchall()
+            con.close()
+            assert not any("[meter]" in (r[0] or "") or "[meter]" in (r[1] or "") for r in rows)
             # Split strictly on LF (never U+2028!).
             raw_lines = [l for l in p2.stdout.decode("utf-8").split("\n") if l]
             records = [json.loads(l) for l in raw_lines]
@@ -156,6 +175,36 @@ def main() -> int:
             assert len(exp_lines) >= 4
         finally:
             srv.shutdown()
+
+        print("[M4] 5. overflow error -> forced compaction -> one retry")
+        err400 = json.dumps({"type": "error", "error": {"type": "invalid_request_error",
+                           "message": "prompt is too long: 210000 tokens > 200000 maximum"}}).encode("utf-8")
+        srv2, state2 = make_sse_server([
+            ant_text_sse("hello one"),
+            (400, "application/json", err400),
+            ant_text_sse("Short summary of earlier turn."),
+            ant_text_sse("recovered after compact"),
+        ])
+        db2 = tmp / "fly_overflow.db"
+        base2 = f"http://127.0.0.1:{srv2.server_port}"
+        try:
+            subprocess.run(
+                [str(fly_bin), "--print", "--provider", "anthropic", "--db", str(db2), "--base-url", base2, "--api-key", "k", "remember turn one"],
+                capture_output=True, text=True, check=True, env=env,
+            )
+            p5 = subprocess.run(
+                [str(fly_bin), "--print", "--continue", "--provider", "anthropic", "--db", str(db2), "--base-url", base2, "--api-key", "k", "second prompt"],
+                capture_output=True, text=True, check=True, env=env,
+            )
+            assert p5.stdout.strip() == "recovered after compact", repr(p5.stdout)
+            assert len(state2["bodies"]) == 4, len(state2["bodies"])
+            retry_body = json.loads(state2["bodies"][3])
+            retry_text = json.dumps(retry_body)
+            assert "Short summary of earlier turn." in retry_text
+            assert "remember turn one" not in retry_text
+            assert "second prompt" in retry_text
+        finally:
+            srv2.shutdown()
 
     print("[M4] ALL TESTS PASSED")
     return 0

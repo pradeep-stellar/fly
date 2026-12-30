@@ -206,6 +206,46 @@ static int stream_sink_cb(const fly_assistant_event_t *ev, void *sink_ctx) {
     return 0;
 }
 
+static bool text_has_ci_ascii(const char *haystack, const char *needle) {
+    if (haystack == nullptr || needle == nullptr || needle[0] == '\0') return false;
+    size_t nl = strlen(needle);
+    for (const char *p = haystack; *p != '\0'; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] != '\0') {
+            unsigned char a = (unsigned char)p[i], b = (unsigned char)needle[i];
+            if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+            if (a != b) break;
+            i++;
+        }
+        if (i == nl) return true;
+    }
+    return false;
+}
+
+static bool error_is_context_overflow(const char *msg) {
+    static const char *const k[] = {
+        "prompt is too long", "context_length_exceeded", "context length", "maximum context",
+        "too many tokens", "input is too long", "reduce the length of the messages",
+        "request too large", "http 413", "exceeds the context", "exceeds maximum context",
+        "token limit", "too long",
+    };
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+        if (text_has_ci_ascii(msg, k[i])) return true;
+    }
+    return false;
+}
+
+/* A compacted transcript has no tool declarations; redeclare the current tools before the request. */
+static void ensure_tool_declarations(fly_agent_t *agent) {
+    bool has_delta = false;
+    fly_message_t delta_msg = {};
+    if (build_tool_delta_message(agent, &has_delta, &delta_msg) == FLY_OK && has_delta) {
+        (void)msg_vec_push_clone(&agent->messages, &agent->messages_len, &agent->messages_cap, &delta_msg);
+        fly_message_free(&delta_msg);
+    }
+}
+
 static fly_status_t stream_assistant_response(fly_agent_t *agent, fly_message_t *out_msg) {
     stream_sink_state_t sink_state = { .agent = agent };
     (void)fly_message_init_assistant_empty(&sink_state.current, &agent->config.model, FLY_STOP_PENDING, nullptr, fly_now_ms());
@@ -220,51 +260,77 @@ static fly_status_t stream_assistant_response(fly_agent_t *agent, fly_message_t 
         .thinking_level = agent->config.thinking_level,
         .max_retry_delay_ms = 60000u,
     };
-    fly_transcript_t tr = {
-        .messages = agent->messages,
-        .messages_len = agent->messages_len,
-    };
-    fly_message_t meter_msg = {};
-    fly_message_t *tmp_msgs = nullptr;
-    char meter[384];
-    meter[0] = '\0';
-    if (agent->config.hooks.meter_line != nullptr) {
-        agent->config.hooks.meter_line(meter, sizeof(meter), agent->config.hooks.ctx);
-    }
-    if (meter[0] != '\0' && fly_message_init_user_text(&meter_msg, meter, fly_now_ms()) == FLY_OK) {
-        tmp_msgs = malloc((agent->messages_len + 1u) * sizeof(*tmp_msgs));
-        if (tmp_msgs != nullptr) {
-            if (agent->messages_len > 0) {
-                memcpy(tmp_msgs, agent->messages, agent->messages_len * sizeof(*tmp_msgs));
+
+    bool skip_prepare = false;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (!skip_prepare && agent->config.hooks.prepare_context != nullptr &&
+            agent->config.hooks.prepare_context(agent->config.hooks.ctx, false)) {
+            ensure_tool_declarations(agent);
+        }
+        skip_prepare = false;
+
+        fly_transcript_t tr = {
+            .messages = agent->messages,
+            .messages_len = agent->messages_len,
+        };
+        fly_message_t meter_msg = {};
+        fly_message_t *tmp_msgs = nullptr;
+        char meter[384];
+        meter[0] = '\0';
+        if (agent->config.hooks.meter_line != nullptr) {
+            agent->config.hooks.meter_line(meter, sizeof(meter), agent->config.hooks.ctx);
+        }
+        if (meter[0] != '\0' && fly_message_init_user_text(&meter_msg, meter, fly_now_ms()) == FLY_OK) {
+            tmp_msgs = malloc((agent->messages_len + 1u) * sizeof(*tmp_msgs));
+            if (tmp_msgs != nullptr) {
+                if (agent->messages_len > 0) {
+                    memcpy(tmp_msgs, agent->messages, agent->messages_len * sizeof(*tmp_msgs));
+                }
+                tmp_msgs[agent->messages_len] = meter_msg;
+                tr.messages = tmp_msgs;
+                tr.messages_len = agent->messages_len + 1u;
+            } else {
+                fly_message_free(&meter_msg);
+                memset(&meter_msg, 0, sizeof(meter_msg));
             }
-            tmp_msgs[agent->messages_len] = meter_msg;
-            tr.messages = tmp_msgs;
-            tr.messages_len = agent->messages_len + 1u;
-        } else {
-            fly_message_free(&meter_msg);
-            memset(&meter_msg, 0, sizeof(meter_msg));
         }
-    }
 
-    fly_status_t st = FLY_ERR_UNSUPPORTED;
-    if (agent->config.stream_fn != nullptr) {
-        st = agent->config.stream_fn(&agent->config.model, &tr, &opts, &agent->cancel, stream_sink_cb, &sink_state, agent->config.stream_ctx);
-    }
-    free(tmp_msgs);
-    fly_message_free(&meter_msg);
-
-    if (!sink_state.finished) {
-        if (fly_cancel_is_cancelled(&agent->cancel) || st == FLY_ERR_ABORTED) {
-            sink_state.current.stop_reason = FLY_STOP_ABORTED;
-            free(sink_state.current.error_message);
-            sink_state.current.error_message = fly_heap_strdup("Operation aborted");
-        } else if (st != FLY_OK) {
-            sink_state.current.stop_reason = FLY_STOP_ERROR;
-            free(sink_state.current.error_message);
-            sink_state.current.error_message = fly_heap_strdup(fly_status_str(st));
-        } else if (sink_state.current.stop_reason == FLY_STOP_PENDING) {
-            sink_state.current.stop_reason = FLY_STOP_STOP;
+        fly_status_t st = FLY_ERR_UNSUPPORTED;
+        if (agent->config.stream_fn != nullptr) {
+            st = agent->config.stream_fn(&agent->config.model, &tr, &opts, &agent->cancel, stream_sink_cb, &sink_state, agent->config.stream_ctx);
         }
+        free(tmp_msgs);
+        fly_message_free(&meter_msg);
+
+        if (!sink_state.finished) {
+            if (fly_cancel_is_cancelled(&agent->cancel) || st == FLY_ERR_ABORTED) {
+                sink_state.current.stop_reason = FLY_STOP_ABORTED;
+                free(sink_state.current.error_message);
+                sink_state.current.error_message = fly_heap_strdup("Operation aborted");
+            } else if (st != FLY_OK) {
+                sink_state.current.stop_reason = FLY_STOP_ERROR;
+                free(sink_state.current.error_message);
+                sink_state.current.error_message = fly_heap_strdup(fly_status_str(st));
+            } else if (sink_state.current.stop_reason == FLY_STOP_PENDING) {
+                sink_state.current.stop_reason = FLY_STOP_STOP;
+            }
+        }
+
+        /* A request rejected as too long (nothing streamed yet) gets one forced compaction and retry. */
+        if (attempt == 0 && !sink_state.started &&
+            sink_state.current.stop_reason == FLY_STOP_ERROR &&
+            error_is_context_overflow(sink_state.current.error_message) &&
+            agent->config.hooks.prepare_context != nullptr &&
+            agent->config.hooks.prepare_context(agent->config.hooks.ctx, true)) {
+            ensure_tool_declarations(agent);
+            fly_message_free(&sink_state.current);
+            memset(&sink_state, 0, sizeof(sink_state));
+            sink_state.agent = agent;
+            (void)fly_message_init_assistant_empty(&sink_state.current, &agent->config.model, FLY_STOP_PENDING, nullptr, fly_now_ms());
+            skip_prepare = true;
+            continue;
+        }
+        break;
     }
     sink_state.current.thinking_level = agent->config.thinking_level;
 
@@ -605,6 +671,38 @@ fly_status_t fly_agent_restore_messages(fly_agent_t *agent, const fly_message_t 
         fly_status_t st = msg_vec_push_clone(&agent->messages, &agent->messages_len, &agent->messages_cap, &msgs[i]);
         if (st != FLY_OK) return st;
     }
+    return FLY_OK;
+}
+
+fly_status_t fly_agent_replace_messages(fly_agent_t *agent, const fly_message_t *msgs, size_t count) {
+    if (agent == nullptr) return FLY_ERR_INVALID_ARG;
+    fly_message_t *next = nullptr;
+    size_t next_len = 0;
+    size_t next_cap = 0;
+    if (agent->config.system_prompt != nullptr && agent->config.system_prompt[0] != '\0') {
+        fly_message_t sys_msg = {};
+        fly_content_block_t sblk = {
+            .kind = FLY_CONTENT_TEXT,
+            .as.text.text = (char *)agent->config.system_prompt,
+        };
+        sys_msg.role = FLY_ROLE_SYSTEM;
+        sys_msg.timestamp_ms = fly_now_ms();
+        sys_msg.content = &sblk;
+        sys_msg.content_len = 1;
+        fly_status_t st = msg_vec_push_clone(&next, &next_len, &next_cap, &sys_msg);
+        if (st != FLY_OK) return st;
+    }
+    for (size_t i = 0; i < count; i++) {
+        fly_status_t st = msg_vec_push_clone(&next, &next_len, &next_cap, &msgs[i]);
+        if (st != FLY_OK) {
+            fly_message_array_free(next, next_len);
+            return st;
+        }
+    }
+    fly_message_array_free(agent->messages, agent->messages_len);
+    agent->messages = next;
+    agent->messages_len = next_len;
+    agent->messages_cap = next_cap;
     return FLY_OK;
 }
 

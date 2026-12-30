@@ -1,10 +1,16 @@
+#include "fly/guardrails.h"
 #include "fly/json.h"
 #include "fly/module.h"
+#include "fly/store.h"
+#include "fly/tools.h"
 #include "tool_common.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -12,6 +18,61 @@
 #endif
 
 extern char **environ;
+
+/* One private scratch directory per call: tool calls run in parallel worker threads of one
+ * process, so a PID-based file name would let concurrent scripts overwrite each other. */
+static bool make_tmpdir(char dir[PATH_MAX]) {
+    const char *base = getenv("TMPDIR");
+    if (base == nullptr || base[0] == '\0') base = "/tmp";
+    size_t bl = strlen(base);
+    while (bl > 1 && base[bl - 1] == '/') bl--;
+    int n = snprintf(dir, PATH_MAX, "%.*s/fly_script_XXXXXX", (int)bl, base);
+    return n > 0 && n < PATH_MAX && mkdtemp(dir) != nullptr;
+}
+
+static void cleanup_tmp(const char *dir, const char *src_tmp, const char *bin) {
+    if (src_tmp != nullptr && src_tmp[0] != '\0') (void)remove(src_tmp);
+    if (bin != nullptr && bin[0] != '\0') (void)remove(bin);
+    if (dir != nullptr && dir[0] != '\0') (void)rmdir(dir);
+}
+
+/* Same explanation bash adds when the macOS sandbox stopped a command. */
+static void append_sandbox_hint(fly_buf_t *buf) {
+    (void)fly_buf_append_cstr(buf,
+        "\n\nfly's sandbox limited this script: it can only write to the project, temp folders and package caches, and "
+        "cannot read saved keys. If it needs more, tell the user. The settings are sandbox_allowed and sandbox_auto in "
+        "~/.fly/config.toml.");
+}
+
+/* Cap output like bash does and save the full text as output:<id> so the model can read it. */
+static void cap_output_text(const fly_tool_env_t *env, const char *text, size_t len, fly_buf_t *out) {
+    fly_trunc_result_t tr = {};
+    if (fly_truncate_tail(text != nullptr ? text : "", text != nullptr ? len : 0u,
+                          FLY_DEFAULT_MAX_LINES, FLY_DEFAULT_MAX_BYTES, &tr) != FLY_OK) {
+        if (text != nullptr && len > 0) (void)fly_buf_append(out, text, len);
+        return;
+    }
+    if (tr.content != nullptr) (void)fly_buf_append(out, tr.content, strlen(tr.content));
+    if (tr.truncated) {
+        char id[16] = "";
+        if (env != nullptr && env->store != nullptr) {
+            fly_buf_t full;
+            fly_buf_init(&full);
+            (void)fly_buf_append(&full, text, len);
+            if (env->config == nullptr || fly_toml_get_bool(env->config, "guardrails.redact_secrets", true)) {
+                (void)fly_guardrails_redact_secrets(full.data, full.len);
+            }
+            if (fly_store_output_put_cwd(env->store, full.data != nullptr ? full.data : "", full.len, env->cwd, id) != FLY_OK) {
+                id[0] = '\0';
+            }
+            fly_buf_free(&full);
+        }
+        (void)fly_buf_append_fmt(out, "\n\n[Output truncated: showing last %zu of %zu lines.%s%s]",
+                                 tr.output_lines, tr.total_lines,
+                                 id[0] ? " For all of it, read output:" : "", id[0] ? id : "");
+    }
+    fly_trunc_result_free(&tr);
+}
 
 static char *read_all(const char *path, size_t *out_len) {
     FILE *fp = fopen(path, "rb");
@@ -104,7 +165,8 @@ static fly_status_t run_capture(char **argv, const char *cwd, uint64_t timeout_m
             snprintf(d_root, sizeof(d_root), "ROOT=%s", root);
             snprintf(d_git, sizeof(d_git), "GIT=%s", git);
             snprintf(d_home, sizeof(d_home), "HOME=%s", home);
-            char *sargv[24];
+            /* The compiler takes 20+ arguments (include paths), so leave room for the whole list. */
+            char *sargv[64];
             size_t si = 0;
             sargv[si++] = "sandbox-exec";
             sargv[si++] = "-D";
@@ -115,7 +177,7 @@ static fly_status_t run_capture(char **argv, const char *cwd, uint64_t timeout_m
             sargv[si++] = d_home;
             sargv[si++] = "-p";
             sargv[si++] = (char *)fly_tool_sandbox_profile();
-            for (size_t i = 0; argv[i] != nullptr && si + 1 < 24; i++) sargv[si++] = argv[i];
+            for (size_t i = 0; argv[i] != nullptr && si + 1 < 64; i++) sargv[si++] = argv[i];
             sargv[si] = nullptr;
             execve("/usr/bin/sandbox-exec", sargv, environ);
             _exit(127);
@@ -216,20 +278,26 @@ static fly_status_t script_run(const fly_tool_exec_ctx_t *ctx, bool sandbox, fly
                               ? (uint64_t)(to_n->as.number * 1000.0)
                               : 120000ull;
 
-    char src_path[PATH_MAX];
+    char tmpdir[PATH_MAX] = "";
+    char src_path[PATH_MAX] = "";
     bool wrote_tmp = false;
     const char *src_text = nullptr;
     size_t src_len = 0;
+    char *owned_src = nullptr;
     if (src_n != nullptr && src_n->kind == FLY_JSON_STRING && src_n->as.string.len > 0) {
         src_text = src_n->as.string.ptr;
         src_len = src_n->as.string.len;
-        snprintf(src_path, sizeof(src_path), "/tmp/fly_tool_script_%ld.c", (long)getpid());
+        if (!make_tmpdir(tmpdir)) return fly_tool_result_set_text(out, "Could not create a temporary directory for the script.", true);
+        snprintf(src_path, sizeof(src_path), "%s/src.c", tmpdir);
         FILE *fp = fopen(src_path, "wb");
-        if (fp == nullptr) return fly_tool_result_set_text(out, "Could not write temporary script.", true);
+        if (fp == nullptr) {
+            cleanup_tmp(tmpdir, nullptr, nullptr);
+            return fly_tool_result_set_text(out, "Could not write temporary script.", true);
+        }
         bool wok = fwrite(src_text, 1, src_len, fp) == src_len;
         fclose(fp);
         if (!wok) {
-            (void)remove(src_path);
+            cleanup_tmp(tmpdir, src_path, nullptr);
             return fly_tool_result_set_text(out, "Could not write temporary script.", true);
         }
         wrote_tmp = true;
@@ -238,8 +306,13 @@ static fly_status_t script_run(const fly_tool_exec_ctx_t *ctx, bool sandbox, fly
         size_t n = 0;
         char *all = read_all(src_path, &n);
         if (all == nullptr) return fly_tool_result_set_text(out, "Could not read script path.", true);
+        owned_src = all;
         src_text = all;
         src_len = n;
+        if (!make_tmpdir(tmpdir)) {
+            free(owned_src);
+            return fly_tool_result_set_text(out, "Could not create a temporary directory for the script.", true);
+        }
     } else {
         return fly_tool_result_set_text(out, "Provide source or path.", true);
     }
@@ -247,8 +320,17 @@ static fly_status_t script_run(const fly_tool_exec_ctx_t *ctx, bool sandbox, fly
     char sdk[PATH_MAX], lib[PATH_MAX], bin[PATH_MAX];
     bool have_sdk = find_sdk(sdk, lib);
     bool need_lib = needs_script_lib(src_text, src_len);
-    if (path_n != nullptr && src_n == nullptr) free((void *)src_text);
-    snprintf(bin, sizeof(bin), "/tmp/fly_tool_script_%ld", (long)getpid());
+    free(owned_src);
+    if (need_lib && (!have_sdk || access(lib, R_OK) != 0)) {
+        cleanup_tmp(tmpdir, wrote_tmp ? src_path : nullptr, nullptr);
+        (void)set_json_result(out, false, 1,
+                              "This script includes fly C script SDK headers, but the SDK (include/fly/script.h and "
+                              "build/libfly_script.a) was not found in this workspace or next to this binary. Build it with `make script-lib` "
+                              "(clang builds; ftlc builds omit the script libraries) or write plain C that does not "
+                              "include the SDK headers.", true);
+        return FLY_OK;
+    }
+    snprintf(bin, sizeof(bin), "%s/bin", tmpdir);
 
     char *cargv[32];
     size_t ci = 0;
@@ -300,10 +382,16 @@ static fly_status_t script_run(const fly_tool_exec_ctx_t *ctx, bool sandbox, fly
     fly_buf_init(&clog);
     int cexit = 1;
     bool cto = false, cab = false;
-    fly_status_t cst = run_capture(cargv, env != nullptr ? env->cwd : nullptr, timeout_ms, ctx->cancel, false, &clog, &cexit, &cto, &cab);
+    /* Compile under the same sandbox: a #include must not read keys the run step cannot. */
+    fly_status_t cst = run_capture(cargv, env != nullptr ? env->cwd : nullptr, timeout_ms, ctx->cancel, sandbox, &clog, &cexit, &cto, &cab);
     if (cst != FLY_OK || cexit != 0 || cto || cab) {
-        if (wrote_tmp) (void)remove(src_path);
-        (void)remove(bin);
+        bool cdenied = sandbox && !cto && !cab && cexit != 0 &&
+                       clog.data != nullptr && strstr(clog.data, "not permitted") != nullptr;
+        if (cdenied) {
+            *blocked = true;
+            append_sandbox_hint(&clog);
+        }
+        cleanup_tmp(tmpdir, wrote_tmp ? src_path : nullptr, bin);
         fly_status_t st = set_json_result(out, false, cto ? 124 : cexit, clog.data, true);
         fly_buf_free(&clog);
         return st;
@@ -327,13 +415,20 @@ static fly_status_t script_run(const fly_tool_exec_ctx_t *ctx, bool sandbox, fly
     int rexit = 1;
     bool rto = false, rab = false;
     (void)run_capture(rargv, env != nullptr ? env->cwd : nullptr, timeout_ms, ctx->cancel, sandbox, &output, &rexit, &rto, &rab);
-    if (wrote_tmp) (void)remove(src_path);
-    (void)remove(bin);
+    cleanup_tmp(tmpdir, wrote_tmp ? src_path : nullptr, bin);
 
-    bool denied = output.data != nullptr && strstr(output.data, "not permitted") != nullptr;
-    if (sandbox && denied) *blocked = true;
+    bool denied = sandbox && !rto && !rab && rexit != 0 &&
+                  output.data != nullptr && strstr(output.data, "not permitted") != nullptr;
+    if (denied) {
+        *blocked = true;
+        append_sandbox_hint(&output);
+    }
+    fly_buf_t capped;
+    fly_buf_init(&capped);
+    cap_output_text(env, output.data, output.len, &capped);
     fly_status_t st = set_json_result(out, rexit == 0 && !rto && !rab, rto ? 124 : rexit,
-                                      output.data != nullptr ? output.data : "", rexit != 0 || rto || rab);
+                                      capped.data != nullptr ? capped.data : "", rexit != 0 || rto || rab);
+    fly_buf_free(&capped);
     fly_buf_free(&output);
     return st;
 }

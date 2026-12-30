@@ -1020,7 +1020,8 @@ int fly_gui_self_test(void) {
                                strstr(rt_s1.system_prompt_buf, "S1_TEST_MARKER") != nullptr &&
                                strstr(rt_s1.system_prompt_buf, tdir) != nullptr &&
                                strstr(rt_s1.system_prompt_buf, "coding agent") != nullptr &&
-                               strstr(rt_s1.system_prompt_buf, "meter line") != nullptr &&
+                               strstr(rt_s1.system_prompt_buf, "[meter] line") != nullptr &&
+                               strstr(rt_s1.system_prompt_buf, "compacts older turns") != nullptr &&
                                strstr(rt_s1.system_prompt_buf, "Use file/shell tools") == nullptr;
                 char meter[256];
                 fly_runtime_format_meter(&rt_s1, meter, sizeof(meter));
@@ -10435,7 +10436,7 @@ static void emit_control(gui_app_t *app, float w) {
             control_line(app, w, line, false, th->text_hi);
             snprintf(line, sizeof(line), "Tool mode: %s — %s", mode_word,
                      rt->tool_mode == 1 ? "fly asks first; read-only commands and your rules run without asking"
-                     : rt->tool_mode == 2 ? "bash, write and edit are blocked unless tool_allow matches"
+                     : rt->tool_mode == 2 ? "bash, script, write and edit are blocked unless tool_allow matches"
                                           : "tools run without asking");
             control_line(app, w, line, false, th->text_hi);
 #ifdef __APPLE__
@@ -14018,6 +14019,9 @@ static bool selftest_allow(void) {
     ok = ok && allow_probe_run(&rt, &p, "mcp__a__b", "x", "2", 0) == 'r' && allow_probe_run(&rt, &p, "mcp__a__c", "x", "1", 0) == 'n';
     ok = ok && allow_probe_run(&rt, &p, "write", "path", "a.c", FLY_APPROVE_TOOL) == 'y' && !p.can_tool && !p.can_exact;
     ok = ok && allow_probe_run(&rt, &p, "write", "path", "b.c", 0) == 'n';
+    /* script is a mutating tool: it asks in ask mode and cannot be saved as a tool rule. */
+    ok = ok && allow_probe_run(&rt, &p, "script", "source", "int main(void){return 0;}", 0) == 'n';
+    ok = ok && allow_probe_run(&rt, &p, "script", "source", "int main(void){return 0;}", FLY_APPROVE_ONCE) == 'y' && !p.can_tool && !p.can_exact;
     ok = ok && allow_probe_run(&rt, &p, "bash", "command", "curl -u bob:hunter2 https://x.io", FLY_APPROVE_EXACT) == 'y' && !p.can_exact;
     ok = ok && allow_probe_run(&rt, &p, "bash", "command", "curl -u bob:hunter2 https://x.io", 0) == 'n';
     /* tool_allow used to match its text anywhere in the input. */
@@ -14026,6 +14030,7 @@ static bool selftest_allow(void) {
          allow_probe_run(&rt, &p, "write", "path", "src/docs/a", 0) == 'n';
     rt.tool_mode = 2; /* saved rules and the read-only list are for ask mode */
     ok = ok && allow_probe_run(&rt, &p, "bash", "command", "make test", 0) == 'b' && allow_probe_run(&rt, &p, "bash", "command", "git push", 0) == 'r';
+    ok = ok && allow_probe_run(&rt, &p, "script", "source", "int main(void){return 0;}", 0) == 'b';
     /* Auto mode is confined only on request. After a block, the user may let the command run again without the sandbox. */
     rt.tool_mode = 0;
     ok = ok && allow_probe_run(&rt, &p, "bash", "command", "rm x", 0) == 'r' && !p.sandbox && !p.why[0];
@@ -14034,6 +14039,7 @@ static bool selftest_allow(void) {
     static const char cfg2[] = "sandbox_auto = true\n";
     ok = ok && fly_toml_parse(&rt.config, cfg2, strlen(cfg2), err, sizeof(err)) == FLY_OK;
     ok = ok && allow_probe_run(&rt, &p, "bash", "command", "rm x", 0) == 'r' && p.sandbox && p.told_sandbox && allow_probe_run(&rt, &p, "read", "path", "a", 0) == 'r' && !p.sandbox;
+    ok = ok && allow_probe_run(&rt, &p, "script", "source", "int main(void){return 0;}", 0) == 'r' && p.sandbox && p.told_sandbox;
 #endif
     fly_arena_t rar;
     fly_arena_init(&rar, 0);

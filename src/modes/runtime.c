@@ -70,6 +70,8 @@ static void rt_meter_line(char *out, size_t cap, void *ctx) {
     fly_runtime_format_meter((const fly_runtime_t *)ctx, out, cap);
 }
 
+static bool rt_prepare_context(void *ctx, bool force);
+
 static bool is_mutating_tool(const char *name) {
     if (name == nullptr) return false;
     return strcmp(name, "bash") == 0 || strcmp(name, "script") == 0 || strcmp(name, "write") == 0 || strcmp(name, "edit") == 0;
@@ -505,6 +507,8 @@ static void rt_event_listener(const fly_agent_event_t *ev, void *ctx) {
     fly_runtime_t *rt = (fly_runtime_t *)ctx;
     if (ev->kind == FLY_AGENT_EV_START) {
         rt->prompt_started_ms = fly_now_ms();
+        memset(&rt->turn_usage, 0, sizeof(rt->turn_usage));
+        rt->turn_calls = 0;
         char mscope[96], trust_dec[16] = "unset";
         const char *ms = fly_runtime_memory_scope(rt, mscope, sizeof(mscope));
         if (rt->store) (void)fly_store_trust_get(rt->store, fly_runtime_trust_key(rt), trust_dec);
@@ -568,6 +572,20 @@ static void rt_event_listener(const fly_agent_event_t *ev, void *ctx) {
             rt->session_usage.cache_write += ev->message->usage.cache_write;
             rt->session_usage.total_tokens += ev->message->usage.total_tokens;
             rt->session_usage.cost.total  += ev->message->usage.cost.total;
+            rt->turn_usage.input          += ev->message->usage.input;
+            rt->turn_usage.output         += ev->message->usage.output;
+            rt->turn_usage.cache_read     += ev->message->usage.cache_read;
+            rt->turn_usage.cache_write    += ev->message->usage.cache_write;
+            rt->turn_usage.total_tokens   += ev->message->usage.total_tokens;
+            rt->turn_usage.cost.total     += ev->message->usage.cost.total;
+            rt->turn_calls++;
+            /* Provider-reported input + cache + reply is the next request's starting context. */
+            uint64_t reported = ev->message->usage.input + ev->message->usage.cache_read +
+                                ev->message->usage.cache_write + ev->message->usage.output;
+            if (reported > 0 && ev->message->stop_reason != FLY_STOP_ERROR &&
+                ev->message->stop_reason != FLY_STOP_ABORTED) {
+                rt->last_context_tokens = reported;
+            }
             fly_buf_t txt;
             fly_buf_init(&txt);
             for (size_t i = 0; i < ev->message->content_len; ++i) {
@@ -1255,6 +1273,7 @@ fly_status_t fly_runtime_init(fly_runtime_t *rt, const fly_runtime_opts_t *opts)
             .before_tool_call = rt_before_tool_call,
             .after_tool_call = rt_after_tool_call,
             .meter_line = rt_meter_line,
+            .prepare_context = rt_prepare_context,
         },
     };
     st = fly_agent_init(&rt->agent, &acfg);
@@ -1967,7 +1986,9 @@ void fly_runtime_rebuild_system_prompt(fly_runtime_t *rt) {
         "(its commands, configuration, specs, GUI, or C extension API). "
         "The script tool compiles and runs a C file that may include `fly/script.h` for parse, transform, and inspect work. "
         "bash runs project commands such as git, compilers, and tests. "
-        "Before each model call you see a meter line with the turn number, context size, tokens, cost, and elapsed time."
+        "Before each model call you see a [meter] line from the harness (not user input): call number, "
+        "context used against the context window, tokens and cost for this turn and the session, and elapsed time. "
+        "The harness compacts older turns automatically when the next call would not fit."
     );
 
     bool real_cwd = (rt->cwd[0] != '\0' && strcmp(rt->cwd, "/") != 0);
@@ -2096,6 +2117,7 @@ fly_status_t fly_runtime_replay_session(fly_runtime_t *rt) {
     size_t count = 0;
     fly_status_t st = fly_store_build_context_entries(rt->store, rt->session.id, nullptr, &entries, &count);
     if (st != FLY_OK) return st;
+    rt->last_context_tokens = 0;
 
     fly_message_t *msgs = count > 0 ? calloc(count, sizeof(fly_message_t)) : nullptr;
     size_t mlen = 0;
@@ -2105,6 +2127,7 @@ fly_status_t fly_runtime_replay_session(fly_runtime_t *rt) {
     }
 
     memset(&rt->session_usage, 0, sizeof(rt->session_usage));
+    rt->turn_calls = 0;
     rt->compact_count = 0;
 
     /* Track tool_call IDs emitted by the most recent assistant message so matching tool_results replay cleanly. */
@@ -2303,6 +2326,9 @@ fly_status_t fly_runtime_new_session(fly_runtime_t *rt, const char *custom_id, c
     rt->session = next;
     rt->last_entry_id[0] = '\0';
     memset(&rt->session_usage, 0, sizeof(rt->session_usage));
+    memset(&rt->turn_usage, 0, sizeof(rt->turn_usage));
+    rt->turn_calls = 0;
+    rt->last_context_tokens = 0;
     rt->compact_count = 0;
     fly_agent_reset(&rt->agent);
     rt->agent.config.session_id = rt->session.id;
@@ -2442,6 +2468,9 @@ fly_status_t fly_runtime_fork_session(
 
     rt->session = child;
     snprintf(rt->last_entry_id, sizeof(rt->last_entry_id), "%s", child.leaf_id);
+    memset(&rt->turn_usage, 0, sizeof(rt->turn_usage));
+    rt->turn_calls = 0;
+    rt->last_context_tokens = 0;
     fly_agent_reset(&rt->agent);
     rt->agent.config.session_id = rt->session.id;
     fly_runtime_rebuild_system_prompt(rt);
@@ -2529,53 +2558,113 @@ void fly_runtime_context_stats(const fly_runtime_t *rt, fly_context_stats_t *out
                         out->user_tokens + out->assistant_tokens + out->tool_tokens + out->image_tokens;
 }
 
+static uint64_t estimate_message_context_tokens(const fly_message_t *m) {
+    uint64_t total = 0;
+    for (size_t c = 0; c < m->content_len; c++) {
+        const fly_content_block_t *b = &m->content[c];
+        if (b->kind == FLY_CONTENT_TEXT && b->as.text.text != nullptr) {
+            total += fly_estimate_text_tokens(b->as.text.text, strlen(b->as.text.text));
+        } else if (b->kind == FLY_CONTENT_THINKING && b->as.thinking.thinking != nullptr) {
+            total += fly_estimate_text_tokens(b->as.thinking.thinking, strlen(b->as.thinking.thinking));
+        } else if (b->kind == FLY_CONTENT_TOOL_CALL && b->as.tool_call.args_json != nullptr) {
+            total += fly_estimate_text_tokens(b->as.tool_call.args_json, strlen(b->as.tool_call.args_json));
+        } else if (b->kind == FLY_CONTENT_IMAGE) {
+            total += 1200u; /* rough multimodal image token estimate */
+        }
+    }
+    /* Tool declarations ride on system messages and count against the window like any other input. */
+    for (size_t a = 0; a < m->tools_added_len; a++) {
+        const fly_tool_decl_t *d = &m->tools_added[a];
+        size_t n = 8u; /* JSON wrapper */
+        if (d->name != nullptr) n += strlen(d->name);
+        if (d->description != nullptr) n += strlen(d->description);
+        if (d->parameters_json != nullptr) n += strlen(d->parameters_json);
+        total += fly_estimate_text_tokens("", n);
+    }
+    return total;
+}
+
 uint64_t fly_runtime_estimate_context_tokens(const fly_runtime_t *rt) {
     if (rt == nullptr) return 0;
     uint64_t total = 0;
     for (size_t i = 0; i < rt->agent.messages_len; i++) {
-        const fly_message_t *m = &rt->agent.messages[i];
-        for (size_t c = 0; c < m->content_len; c++) {
-            const fly_content_block_t *b = &m->content[c];
-            if (b->kind == FLY_CONTENT_TEXT && b->as.text.text != nullptr) {
-                total += fly_estimate_text_tokens(b->as.text.text, strlen(b->as.text.text));
-            } else if (b->kind == FLY_CONTENT_TOOL_CALL && b->as.tool_call.args_json != nullptr) {
-                total += fly_estimate_text_tokens(b->as.tool_call.args_json, strlen(b->as.tool_call.args_json));
-            } else if (b->kind == FLY_CONTENT_IMAGE) {
-                total += 1200u; /* rough multimodal image token estimate */
-            }
-        }
+        total += estimate_message_context_tokens(&rt->agent.messages[i]);
     }
     return total;
+}
+
+/* Context size for the next call: the provider-reported size of the last reply plus an
+ * estimate of everything appended since, or the local estimate when no report exists. */
+uint64_t fly_runtime_context_tokens(const fly_runtime_t *rt) {
+    if (rt == nullptr) return 0;
+    uint64_t estimate = fly_runtime_estimate_context_tokens(rt);
+    if (rt->last_context_tokens == 0) return estimate;
+    size_t i = rt->agent.messages_len;
+    while (i > 0 && rt->agent.messages[i - 1].role != FLY_ROLE_ASSISTANT) i--;
+    uint64_t delta = 0;
+    for (size_t k = i; k < rt->agent.messages_len; k++) {
+        delta += estimate_message_context_tokens(&rt->agent.messages[k]);
+    }
+    return rt->last_context_tokens + delta;
+}
+
+static uint32_t runtime_context_window(const fly_runtime_t *rt) {
+    return rt->agent.config.model.context_window > 0 ? rt->agent.config.model.context_window : 200000u;
+}
+
+/* Room kept for the reply and estimator error before compaction triggers. */
+static uint64_t runtime_context_reserve(const fly_runtime_t *rt) {
+    uint32_t win = runtime_context_window(rt);
+    uint32_t out = rt->agent.config.model.max_tokens > 0 ? rt->agent.config.model.max_tokens : 8192u;
+    uint64_t reserve = (uint64_t)out + (uint64_t)(win / 16u);
+    if (reserve > (uint64_t)win / 2u) reserve = (uint64_t)win / 2u;
+    return reserve;
+}
+
+static bool runtime_context_would_overflow(const fly_runtime_t *rt) {
+    uint64_t ctx = fly_runtime_context_tokens(rt);
+    uint64_t win = (uint64_t)runtime_context_window(rt);
+    return ctx + runtime_context_reserve(rt) >= win;
+}
+
+static bool rt_prepare_context(void *ctx, bool force) {
+    fly_runtime_t *rt = (fly_runtime_t *)ctx;
+    if (rt == nullptr || rt->compacting) return false;
+    if (!force && !runtime_context_would_overflow(rt)) return false;
+    rt->compacting = true;
+    fly_status_t st = fly_runtime_compact(rt, nullptr, 16000u, nullptr);
+    rt->compacting = false;
+    return st == FLY_OK;
 }
 
 void fly_runtime_format_meter(const fly_runtime_t *rt, char *out, size_t cap) {
     if (out == nullptr || cap == 0) return;
     out[0] = '\0';
     if (rt == nullptr) return;
-    uint32_t turn = 1;
-    for (size_t i = 0; i < rt->agent.messages_len; i++) {
-        if (rt->agent.messages[i].role == FLY_ROLE_ASSISTANT) turn++;
-    }
-    uint64_t ctx = fly_runtime_estimate_context_tokens(rt);
+    uint32_t call = rt->turn_calls + 1u;
+    uint64_t ctx = fly_runtime_context_tokens(rt);
+    uint64_t win = (uint64_t)runtime_context_window(rt);
+    uint32_t pct = win > 0 ? (uint32_t)((ctx * 100u) / win) : 0u;
     uint64_t elapsed_ms = 0;
     if (rt->prompt_started_ms > 0) {
         uint64_t now = fly_now_ms();
         if (now > rt->prompt_started_ms) elapsed_ms = now - rt->prompt_started_ms;
     }
+    const fly_usage_t *turn = &rt->turn_usage;
     const fly_usage_t *u = &rt->session_usage;
-    if (u->cost.total > 0.0) {
-        snprintf(out, cap,
-                 "[meter] turn %u · context %llu tokens · in %llu (cache %llu) out %llu · cost $%.4f · %.1fs",
-                 turn, (unsigned long long)ctx, (unsigned long long)u->input,
-                 (unsigned long long)u->cache_read, (unsigned long long)u->output,
-                 u->cost.total, (double)elapsed_ms / 1000.0);
-    } else {
-        snprintf(out, cap,
-                 "[meter] turn %u · context %llu tokens · in %llu (cache %llu) out %llu · %.1fs",
-                 turn, (unsigned long long)ctx, (unsigned long long)u->input,
-                 (unsigned long long)u->cache_read, (unsigned long long)u->output,
-                 (double)elapsed_ms / 1000.0);
+    char cost[96];
+    cost[0] = '\0';
+    if (turn->cost.total > 0.0 || u->cost.total > 0.0) {
+        snprintf(cost, sizeof(cost), " · turn $%.4f · session $%.4f", turn->cost.total, u->cost.total);
     }
+    snprintf(out, cap,
+             "[meter] call %u · context %llu/%llu (%u%%) · turn in %llu (cache %llu) out %llu%s · "
+             "session in %llu out %llu · %.1fs",
+             call, (unsigned long long)ctx, (unsigned long long)win, pct,
+             (unsigned long long)turn->input, (unsigned long long)turn->cache_read,
+             (unsigned long long)turn->output, cost,
+             (unsigned long long)u->input, (unsigned long long)u->output,
+             (double)elapsed_ms / 1000.0);
 }
 
 static int compact_sink_cb(const fly_assistant_event_t *ev, void *sink_ctx) {
@@ -2640,6 +2729,11 @@ fly_status_t fly_runtime_compact(
     /* Force compacting at least the older half on explicit/small-context compaction. */
     if (rel_cut == 0) rel_cut = avail / 2;
     size_t cut = start + rel_cut;
+    /* Keep tool-call groups intact: never start the kept slice on a tool result. */
+    while (cut > start && cut < rt->agent.messages_len &&
+           rt->agent.messages[cut].role == FLY_ROLE_TOOL_RESULT) {
+        cut--;
+    }
     if (cut <= start) return FLY_ERR_NOT_FOUND;
 
     /* Collect excerpt + file ops from older slice. */
@@ -2775,9 +2869,10 @@ fly_status_t fly_runtime_compact(
         for (size_t i = 0; i < keep_n; i++) {
             (void)fly_message_clone(&new_msgs[1u + i], &rt->agent.messages[cut + i]);
         }
-        (void)fly_agent_restore_messages(&rt->agent, new_msgs, new_n);
+        (void)fly_agent_replace_messages(&rt->agent, new_msgs, new_n);
         fly_message_array_free(new_msgs, new_n);
     }
+    rt->last_context_tokens = 0;
     rt->compact_count++;
 
     if (out_summary != nullptr) {
@@ -2821,12 +2916,8 @@ fly_status_t fly_runtime_run_prompt_with_images(
         }
     }
 
-    /* Compact only when the conversation would no longer fit the model window. */
-    uint32_t ctx_win = rt->agent.config.model.context_window > 0 ? rt->agent.config.model.context_window : 200000u;
-    if (fly_runtime_estimate_context_tokens(rt) >= (uint64_t)ctx_win) {
-        fly_cancel_reset(&rt->agent.cancel);
-        if (fly_runtime_compact(rt, nullptr, 16000u, nullptr) == FLY_ERR_ABORTED) return FLY_ERR_ABORTED;
-    }
+    /* Context compaction is checked before every model call (see rt_prepare_context), including
+     * mid-turn tool loops, because the new prompt and tool results are appended after this point. */
 
     /* Run optional [verify] cmd stop-hook once after a turn that edited/wrote files. */
     rt->turn_modified_files = false;

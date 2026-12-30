@@ -139,6 +139,9 @@ typedef struct fly_agent_hooks {
     const char *(*missing_tool_error)(const fly_tool_call_t *tool_call, void *ctx);
     const char *(*get_api_key)(const char *provider, void *ctx);
     void (*meter_line)(char *out, size_t cap, void *ctx); /* appended to the request only; not stored */
+    /* Called before every model call. May rewrite agent->messages (e.g. compact).
+     * force is set when the previous request failed as too long. Returns true if messages changed. */
+    bool (*prepare_context)(void *ctx, bool force);
 } fly_agent_hooks_t;
 
 /* ------------------------------------------------------------------------- */
@@ -198,6 +201,8 @@ void                       fly_agent_abort(fly_agent_t *agent);
 [[nodiscard]] fly_status_t fly_agent_prompt_text(fly_agent_t *agent, const char *text);
 [[nodiscard]] fly_status_t fly_agent_prompt_message(fly_agent_t *agent, const fly_message_t *msg);
 [[nodiscard]] fly_status_t fly_agent_restore_messages(fly_agent_t *agent, const fly_message_t *msgs, size_t count);
+/* Replace messages (prepending the system prompt) without clearing queues, cancel state or is_streaming. */
+fly_status_t fly_agent_replace_messages(fly_agent_t *agent, const fly_message_t *msgs, size_t count);
 void                       fly_agent_update_system_prompt(fly_agent_t *agent, const char *system_prompt);
 void                       fly_agent_reset(fly_agent_t *agent);
 

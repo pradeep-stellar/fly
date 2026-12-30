@@ -127,6 +127,10 @@ typedef struct fly_runtime {
     char                   *system_prompt_buf;
     size_t                  project_doc_count;
     fly_usage_t             session_usage;
+    fly_usage_t             turn_usage;          /* reset on AGENT_EV_START; shown in the meter */
+    uint32_t                turn_calls;          /* assistant replies in this prompt; meter shows call N+1 */
+    uint64_t                last_context_tokens; /* provider-reported context of the last reply */
+    bool                    compacting;
     uint32_t                compact_count;
     bool                    turn_modified_files;
     double                  trace_turn_cost;
@@ -182,6 +186,7 @@ void                       fly_runtime_rebuild_system_prompt(fly_runtime_t *rt);
 void                       fly_runtime_refresh_tools(fly_runtime_t *rt);
 [[nodiscard]] fly_status_t fly_runtime_replay_session(fly_runtime_t *rt);
 [[nodiscard]] uint64_t     fly_runtime_estimate_context_tokens(const fly_runtime_t *rt);
+[[nodiscard]] uint64_t     fly_runtime_context_tokens(const fly_runtime_t *rt);
 void                       fly_runtime_format_meter(const fly_runtime_t *rt, char *out, size_t cap);
 
 typedef struct fly_context_stats {

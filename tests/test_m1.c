@@ -5,6 +5,7 @@
 #include "fly/base.h"
 #include "fly/json.h"
 #include "fly/schema.h"
+#include "fly/trace.h"
 
 #include <poll.h>
 #include <pthread.h>
@@ -210,6 +211,35 @@ static void test_schema_validation_and_coercion(void) {
     fly_arena_destroy(&arena);
 }
 
+static void test_trace_sha256_vectors(void) {
+    struct { const char *input; const char *want; } cases[] = {
+        { "", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" },
+        { "abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" },
+        { "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+          "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char hex[65] = { 0 };
+        fly_trace_sha256_hex((const uint8_t *)cases[i].input, strlen(cases[i].input), hex);
+        CHECK(strcmp(hex, cases[i].want) == 0);
+    }
+    /* Lengths at every final-block boundary must not loop or hash wrong. */
+    struct { size_t len; const char *want; char ch; } bounds[] = {
+        { 56, "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a", 'a' },
+        { 60, "42f2d97335669f86846b721a8aa58551a46564eaf6977e3b4836d4645e3e3ed2", 'x' },
+        { 63, "a96b8773f21910f6b1fc287629c1533b494d82301420aa3cfe7d8ebbc18ace77", 'y' },
+        { 64, "72996563049cc84daa2c3f31fd5c3d10770e69d6ebbb8da5b6d76db303dbae43", 'z' },
+        { 120, "864bacb2b3f3b4c49e904e197a03783d6825bc7738ce9e945b14c75dca2b3ff7", 'm' },
+    };
+    for (size_t i = 0; i < sizeof(bounds) / sizeof(bounds[0]); i++) {
+        char buf[128];
+        memset(buf, bounds[i].ch, bounds[i].len);
+        char hex[65] = { 0 };
+        fly_trace_sha256_hex((const uint8_t *)buf, bounds[i].len, hex);
+        CHECK(strcmp(hex, bounds[i].want) == 0);
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /* Faux provider + agent loop integration tests                              */
 /* ------------------------------------------------------------------------- */
@@ -223,6 +253,7 @@ typedef struct {
     const char       *tool_args[4];
     size_t            tool_count;
     bool              wait_cancel;
+    bool              fail_before_start;
     const char       *error_msg;
     fly_usage_t       usage;
 } faux_turn_t;
@@ -235,7 +266,22 @@ typedef struct {
     size_t             saw_tool_removed_events;
     bool               saw_steering_text;
     char               last_user_text[128];
+    char               seen[4][1024];
+    size_t             seen_meter[4];
+    size_t             seen_tool_decls[4];
 } faux_provider_t;
+
+static void test_meter_line_hook(char *out, size_t cap, void *ctx) {
+    (void)ctx;
+    snprintf(out, cap, "[meter] call 1 · context 10/128000 (0%%) · test");
+}
+
+static void append_seen(char *dst, size_t cap, size_t *off, const char *s) {
+    if (s == nullptr || *off >= cap) return;
+    int n = snprintf(dst + *off, cap - *off, "%s", s);
+    if (n > 0) *off += (size_t)n;
+    if (*off >= cap) *off = cap - 1;
+}
 
 static fly_status_t faux_stream(
     const fly_model_t           *model,
@@ -248,26 +294,64 @@ static fly_status_t faux_stream(
 ) {
     (void)opts;
     faux_provider_t *fp = (faux_provider_t *)fn_ctx;
+    size_t idx = fp->calls++;
 
     /* Observe transcript metadata for assertions. */
     fp->saw_tool_added_events = 0;
     fp->saw_tool_removed_events = 0;
+    fp->last_user_text[0] = '\0';
+    if (idx < 4) {
+        fp->seen[idx][0] = '\0';
+        fp->seen_meter[idx] = 0;
+        fp->seen_tool_decls[idx] = 0;
+    }
+    size_t seen_off = 0;
     for (size_t i = 0; i < transcript->messages_len; ++i) {
         const fly_message_t *m = &transcript->messages[i];
+        const char *role_tag = m->role == FLY_ROLE_SYSTEM ? "[sys]" : m->role == FLY_ROLE_USER ? "[user]" :
+                               m->role == FLY_ROLE_ASSISTANT ? "[asst]" : "[tool]";
+        if (idx < 4) append_seen(fp->seen[idx], sizeof(fp->seen[idx]), &seen_off, role_tag);
         if (m->role == FLY_ROLE_SYSTEM) {
             fp->saw_tool_added_events += m->tools_added_len;
             fp->saw_tool_removed_events += m->tools_removed_len;
+            if (idx < 4) fp->seen_tool_decls[idx] += m->tools_added_len;
         }
         if (m->role == FLY_ROLE_USER && m->content_len > 0 && m->content[0].kind == FLY_CONTENT_TEXT) {
-            snprintf(fp->last_user_text, sizeof(fp->last_user_text), "%s", m->content[0].as.text.text);
-            if (strstr(m->content[0].as.text.text, "STEER") != nullptr) {
-                fp->saw_steering_text = true;
+            const char *txt = m->content[0].as.text.text != nullptr ? m->content[0].as.text.text : "";
+            if (strncmp(txt, "[meter]", 7) == 0) {
+                if (idx < 4) fp->seen_meter[idx]++;
+            } else {
+                snprintf(fp->last_user_text, sizeof(fp->last_user_text), "%s", txt);
+                if (strstr(txt, "STEER") != nullptr) fp->saw_steering_text = true;
             }
         }
+        for (size_t c = 0; c < m->content_len; ++c) {
+            const fly_content_block_t *b = &m->content[c];
+            if (idx >= 4) break;
+            if (b->kind == FLY_CONTENT_TEXT && b->as.text.text != nullptr) {
+                append_seen(fp->seen[idx], sizeof(fp->seen[idx]), &seen_off, b->as.text.text);
+            } else if (b->kind == FLY_CONTENT_TOOL_CALL) {
+                append_seen(fp->seen[idx], sizeof(fp->seen[idx]), &seen_off, b->as.tool_call.name);
+                append_seen(fp->seen[idx], sizeof(fp->seen[idx]), &seen_off, b->as.tool_call.args_json);
+            }
+        }
+        if (idx < 4) append_seen(fp->seen[idx], sizeof(fp->seen[idx]), &seen_off, "\n");
     }
 
-    size_t idx = fp->calls++;
     faux_turn_t turn = idx < fp->turn_count ? fp->turns[idx] : (faux_turn_t){ .reason = FLY_STOP_STOP, .text_delta = "done" };
+
+    if (turn.fail_before_start) {
+        fly_message_t em = {};
+        (void)fly_message_init_assistant_empty(&em, model, FLY_STOP_ERROR, turn.error_msg, fly_now_ms());
+        fly_assistant_event_t err = {
+            .kind = FLY_AEV_ERROR,
+            .final_msg = &em,
+            .reason = FLY_STOP_ERROR,
+        };
+        sink(&err, sink_ctx);
+        fly_message_free(&em);
+        return FLY_OK;
+    }
 
     if (turn.wait_cancel) {
         for (int i = 0; i < 100; ++i) {
@@ -723,16 +807,155 @@ static void test_agent_abort(void) {
     fly_agent_destroy(&agent);
 }
 
+typedef struct {
+    fly_agent_t *agent;
+    int          calls;
+    int          forced;
+    int          compact_on_call;
+    bool         compact_on_force;
+    const char  *summary;
+} prepare_probe_t;
+
+static bool prepare_probe_hook(void *ctx, bool force) {
+    prepare_probe_t *p = (prepare_probe_t *)ctx;
+    p->calls++;
+    if (force) p->forced++;
+    bool compact = (p->compact_on_force && force) || (p->compact_on_call == p->calls);
+    if (!compact) return false;
+    fly_message_t compacted = {};
+    if (fly_message_init_user_text(&compacted, p->summary, fly_now_ms()) != FLY_OK) return false;
+    bool ok = fly_agent_replace_messages(p->agent, &compacted, 1) == FLY_OK;
+    fly_message_free(&compacted);
+    return ok;
+}
+
+static void test_prepare_context_meter_and_overflow_retry(void) {
+    tool_probe_t tool_probe = {};
+    fly_agent_tool_t tools[] = {
+        {
+            .name = "probe",
+            .label = "Probe",
+            .description = "Probe tool",
+            .parameters_json = "{\"type\":\"object\"}",
+            .execute = sleep_tool_exec,
+            .tool_ctx = &tool_probe,
+        },
+    };
+
+    /* 1. prepare_context runs before every model call; a mid-loop rewrite keeps the
+     * system prompt and tool declarations; the meter is request-only. */
+    faux_turn_t turns[] = {
+        {
+            .reason = FLY_STOP_TOOL_USE,
+            .tool_ids = { "call_1" },
+            .tool_names = { "probe" },
+            .tool_args = { "{}" },
+            .tool_count = 1,
+            .usage = { .input = 100, .output = 20, .total_tokens = 120 },
+        },
+        {
+            .reason = FLY_STOP_STOP,
+            .text_delta = "final answer",
+            .usage = { .input = 200, .output = 30, .total_tokens = 230 },
+        },
+    };
+    faux_provider_t fp = { .turns = turns, .turn_count = 2 };
+    fly_agent_t agent;
+    prepare_probe_t pp = { .agent = &agent, .compact_on_call = 2, .summary = "condensed history" };
+    fly_agent_config_t cfg = {
+        .model = mock_model(),
+        .system_prompt = "SYSTEM PROMPT",
+        .stream_fn = faux_stream,
+        .stream_ctx = &fp,
+        .hooks = {
+            .ctx = &pp,
+            .meter_line = test_meter_line_hook,
+            .prepare_context = prepare_probe_hook,
+        },
+    };
+    CHECK(fly_agent_init(&agent, &cfg) == FLY_OK);
+    CHECK(fly_agent_set_tools(&agent, tools, 1) == FLY_OK);
+    CHECK(fly_agent_prompt_text(&agent, "start") == FLY_OK);
+
+    CHECK(fp.calls == 2 && pp.calls == 2 && pp.forced == 0);
+    CHECK(fp.seen_meter[0] == 1 && fp.seen_meter[1] == 1);
+    CHECK(fp.seen_tool_decls[0] >= 1 && fp.seen_tool_decls[1] >= 1);
+    CHECK(strstr(fp.seen[0], "SYSTEM PROMPT") != nullptr && strstr(fp.seen[0], "start") != nullptr);
+    CHECK(strstr(fp.seen[0], "[meter] call 1") != nullptr);
+    CHECK(strstr(fp.seen[1], "SYSTEM PROMPT") != nullptr &&
+          strstr(fp.seen[1], "condensed history") != nullptr &&
+          strstr(fp.seen[1], "start") == nullptr);
+    bool meter_stored = false, has_summary = false;
+    for (size_t i = 0; i < agent.messages_len; i++) {
+        const fly_message_t *m = &agent.messages[i];
+        for (size_t c = 0; c < m->content_len; c++) {
+            if (m->content[c].kind == FLY_CONTENT_TEXT && m->content[c].as.text.text != nullptr) {
+                if (strstr(m->content[c].as.text.text, "[meter]") != nullptr) meter_stored = true;
+                if (strcmp(m->content[c].as.text.text, "condensed history") == 0) has_summary = true;
+            }
+        }
+    }
+    CHECK(!meter_stored && has_summary);
+    const fly_message_t *last = &agent.messages[agent.messages_len - 1];
+    CHECK(last->role == FLY_ROLE_ASSISTANT && last->stop_reason == FLY_STOP_STOP &&
+          last->content_len > 0 && strcmp(last->content[0].as.text.text, "final answer") == 0);
+    fly_agent_destroy(&agent);
+
+    /* 2. A context-overflow error before streaming forces one compaction and retries once. */
+    faux_turn_t overflow_turns[] = {
+        {
+            .reason = FLY_STOP_ERROR,
+            .fail_before_start = true,
+            .error_msg = "HTTP 400: prompt is too long: 210000 tokens > 200000 maximum",
+        },
+        {
+            .reason = FLY_STOP_STOP,
+            .text_delta = "recovered",
+            .usage = { .input = 50, .output = 7, .total_tokens = 57 },
+        },
+    };
+    faux_provider_t fp2 = { .turns = overflow_turns, .turn_count = 2 };
+    prepare_probe_t pp2 = { .agent = &agent, .compact_on_force = true, .summary = "compacted before retry" };
+    fly_agent_config_t cfg2 = {
+        .model = mock_model(),
+        .system_prompt = "SYSTEM PROMPT 2",
+        .stream_fn = faux_stream,
+        .stream_ctx = &fp2,
+        .hooks = {
+            .ctx = &pp2,
+            .meter_line = test_meter_line_hook,
+            .prepare_context = prepare_probe_hook,
+        },
+    };
+    CHECK(fly_agent_init(&agent, &cfg2) == FLY_OK);
+    CHECK(fly_agent_set_tools(&agent, tools, 1) == FLY_OK);
+    CHECK(fly_agent_prompt_text(&agent, "second try") == FLY_OK);
+
+    CHECK(fp2.calls == 2 && pp2.calls == 2 && pp2.forced == 1);
+    CHECK(fp2.seen_meter[0] == 1 && fp2.seen_meter[1] == 1);
+    CHECK(fp2.seen_tool_decls[0] >= 1 && fp2.seen_tool_decls[1] >= 1);
+    CHECK(strstr(fp2.seen[1], "SYSTEM PROMPT 2") != nullptr &&
+          strstr(fp2.seen[1], "compacted before retry") != nullptr &&
+          strstr(fp2.seen[1], "second try") == nullptr);
+    CHECK(agent.error_message == nullptr);
+    last = &agent.messages[agent.messages_len - 1];
+    CHECK(last->role == FLY_ROLE_ASSISTANT && last->stop_reason == FLY_STOP_STOP &&
+          last->content_len > 0 && strcmp(last->content[0].as.text.text, "recovered") == 0);
+    fly_agent_destroy(&agent);
+}
+
 int main(void) {
     test_arena_and_str();
     test_map();
     test_cancel_and_ids();
     test_json_and_u2028();
     test_schema_validation_and_coercion();
+    test_trace_sha256_vectors();
     test_agent_streaming_and_length_truncation();
     test_agent_parallel_order_and_sequential_override();
     test_hooks_queues_continue_and_tool_deltas();
     test_agent_abort();
+    test_prepare_context_meter_and_overflow_retry();
 
     if (g_failures > 0) {
         fprintf(stderr, "[M1] FAILED (%d failures)\n", g_failures);

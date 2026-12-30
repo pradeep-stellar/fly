@@ -15,6 +15,18 @@ typedef struct {
     bool                         fatal_error;
 } ant_stream_ctx_t;
 
+/* The runtime appends a request-only [meter] user message before every call. It changes every
+ * request, so marking it as a cache breakpoint would waste the write and push the marks off the
+ * stable conversation. */
+static bool is_meter_user_message(const fly_json_t *blocks) {
+    if (blocks == nullptr || blocks->kind != FLY_JSON_ARRAY || blocks->as.array.len != 1) return false;
+    const fly_json_t *blk = blocks->as.array.items[0];
+    if (blk == nullptr || blk->kind != FLY_JSON_OBJECT) return false;
+    const fly_json_t *text = fly_json_obj_get(blk, "text");
+    return text != nullptr && text->kind == FLY_JSON_STRING &&
+           text->as.string.len >= 7 && memcmp(text->as.string.ptr, "[meter]", 7) == 0;
+}
+
 static fly_status_t build_anthropic_body(
     fly_arena_t             *arena,
     const fly_model_t       *model,
@@ -183,6 +195,7 @@ static fly_status_t build_anthropic_body(
         const fly_json_t *blocks = fly_json_obj_get(msgs->as.array.items[i], "content");
         if (role == nullptr || role->kind != FLY_JSON_STRING || role->as.string.len == 0 || role->as.string.ptr[0] != 'u' ||
             blocks == nullptr || blocks->kind != FLY_JSON_ARRAY || blocks->as.array.len == 0) continue;
+        if (is_meter_user_message(blocks)) continue;
         /* Results of tools that ran together form one step, so mark only the last of them. */
         if (marks == 1 && i + 1 < msgs->as.array.len) {
             const fly_json_t *next_role = fly_json_obj_get(msgs->as.array.items[i + 1], "role");

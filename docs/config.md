@@ -157,8 +157,8 @@ max_lines = 100                         # then only the last 100
 
 ## Built-in Tools
 
-- `read`, `bash`, `edit`, `write` — core local coding tools. `bash` accepts `timeout` in seconds (default 120); the process group is killed when it expires
-- `script` — compile and run a C program (`source` or `path`, optional `args`, `timeout` default 120). May include `fly/script.h`. Returns JSON (`ok`, `exit`, `json` or `stdout`). Asks in `ask` mode and is blocked in `readonly` unless `tool_allow` matches
+- `read`, `bash`, `edit`, `write` — core local coding tools. `bash` runs `/bin/sh -c` and accepts `timeout` in seconds (default 120); the process group is killed when it expires
+- `script` — compile and run a C program (`source` or `path`, optional `args`, `timeout` default 120). May include `fly/script.h`. Returns JSON (`ok`, `exit`, `json` or `stdout`); output is capped like `bash` and saved as `output:<id>` when truncated. Asks in `ask` mode and is blocked in `readonly` unless `tool_allow` matches
 - `web_search` — pluggable search (`brave`, `tavily`, `exa`, `searxng`, `custom`, or zero-key `duckduckgo` fallback)
 - `web_fetch` — direct Mbed TLS fetch with HTML-to-text stripping, or `jina` / `firecrawl` / `custom`
 - `fly_docs` — searches and reads the documentation embedded directly inside the `fly` binary (`list` | `search` | `read`)

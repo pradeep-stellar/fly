@@ -34,62 +34,53 @@ static const uint32_t K256[64] = {
 };
 static inline uint32_t ror32(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
 
+static void sha256_compress(uint32_t h[8], const uint8_t blk[64]) {
+    uint32_t w[64];
+    for (size_t j = 0; j < 16u; ++j) {
+        w[j] = ((uint32_t)blk[j * 4u] << 24) | ((uint32_t)blk[j * 4u + 1u] << 16) |
+               ((uint32_t)blk[j * 4u + 2u] << 8) | (uint32_t)blk[j * 4u + 3u];
+    }
+    for (size_t j = 16u; j < 64u; ++j) {
+        uint32_t s0 = ror32(w[j - 15u], 7) ^ ror32(w[j - 15u], 18) ^ (w[j - 15u] >> 3);
+        uint32_t s1 = ror32(w[j - 2u], 17) ^ ror32(w[j - 2u], 19) ^ (w[j - 2u] >> 10);
+        w[j] = w[j - 16u] + s0 + w[j - 7u] + s1;
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (size_t j = 0; j < 64u; ++j) {
+        uint32_t S1 = ror32(e, 6) ^ ror32(e, 11) ^ ror32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = hh + S1 + ch + K256[j] + w[j];
+        uint32_t S0 = ror32(a, 2) ^ ror32(a, 13) ^ ror32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+
 void fly_trace_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
     uint32_t h[8] = {
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
         0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
     };
     const uint8_t *src = data != nullptr ? data : (const uint8_t *)"";
-    uint8_t blk[64];
-    size_t bl = 0;
-
-    for (size_t i = 0; i < len + 1u; ++i) {
-        if (i < len) {
-            blk[bl++] = src[i];
-        } else {
-            blk[bl++] = 0x80u;
-            while (bl != 56u) {
-                if (bl == 64u) goto compress;
-                blk[bl++] = 0u;
-            }
-            uint64_t bits = (uint64_t)len * 8u;
-            for (int k = 7; k >= 0; --k) blk[56 + (7 - k)] = (uint8_t)(bits >> (k * 8));
-            bl = 64u;
-        }
-        if (bl == 64u) {
-        compress:
-            {
-                uint32_t w[64];
-                for (size_t j = 0; j < 16u; ++j) {
-                    w[j] = ((uint32_t)blk[j * 4u] << 24) | ((uint32_t)blk[j * 4u + 1u] << 16) |
-                           ((uint32_t)blk[j * 4u + 2u] << 8) | (uint32_t)blk[j * 4u + 3u];
-                }
-                for (size_t j = 16u; j < 64u; ++j) {
-                    uint32_t s0 = ror32(w[j - 15u], 7) ^ ror32(w[j - 15u], 18) ^ (w[j - 15u] >> 3);
-                    uint32_t s1 = ror32(w[j - 2u], 17) ^ ror32(w[j - 2u], 19) ^ (w[j - 2u] >> 10);
-                    w[j] = w[j - 16u] + s0 + w[j - 7u] + s1;
-                }
-                uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
-                for (size_t j = 0; j < 64u; ++j) {
-                    uint32_t S1 = ror32(e, 6) ^ ror32(e, 11) ^ ror32(e, 25);
-                    uint32_t ch = (e & f) ^ ((~e) & g);
-                    uint32_t t1 = hh + S1 + ch + K256[j] + w[j];
-                    uint32_t S0 = ror32(a, 2) ^ ror32(a, 13) ^ ror32(a, 22);
-                    uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-                    uint32_t t2 = S0 + maj;
-                    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-                }
-                h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
-            }
-            bl = 0u;
-            if (i == len && len % 64u >= 56u) {
-                memset(blk, 0, 56u);
-                uint64_t bits = (uint64_t)len * 8u;
-                for (int k = 7; k >= 0; --k) blk[56 + (7 - k)] = (uint8_t)(bits >> (k * 8));
-                goto compress;
-            }
-        }
+    size_t off = 0;
+    while (len - off >= 64u) {
+        sha256_compress(h, src + off);
+        off += 64u;
     }
+    uint8_t blk[128];
+    size_t rem = len - off;
+    memset(blk, 0, sizeof(blk));
+    if (rem > 0) memcpy(blk, src + off, rem);
+    blk[rem] = 0x80u;
+    size_t total = (rem >= 56u) ? 128u : 64u;
+    uint64_t bits = (uint64_t)len * 8u;
+    for (int k = 7; k >= 0; --k) {
+        blk[total - 8u + (size_t)(7 - k)] = (uint8_t)(bits >> (k * 8));
+    }
+    sha256_compress(h, blk);
+    if (total == 128u) sha256_compress(h, blk + 64);
     static const char HEX[] = "0123456789abcdef";
     for (size_t i = 0; i < 8u; ++i) {
         for (int k = 3; k >= 0; --k) {

@@ -212,7 +212,50 @@ static bool say_yes(void *owner, const char *call_id, const fly_json_t *args) {
     ++*(int *)owner;
     return args != nullptr;
 }
+
+static fly_status_t run_tool_sandboxed(fly_agent_tool_t *t, const char *args_json, fly_tool_result_t *out) {
+    fly_arena_t arena;
+    fly_arena_init(&arena, 4096u);
+    fly_json_t *args = nullptr;
+    char err[64];
+    fly_status_t st = fly_json_parse(&arena, args_json, strlen(args_json), &args, err, sizeof(err));
+    if (st != FLY_OK) { fly_arena_destroy(&arena); return st; }
+    fly_cancel_t cancel;
+    (void)fly_cancel_init(&cancel);
+    fly_tool_exec_ctx_t ctx = {
+        .tool_call_id = "tc",
+        .tool_name = t->name,
+        .args = args,
+        .arena = &arena,
+        .cancel = &cancel,
+        .tool_ctx = t->tool_ctx,
+        .sandbox = true,
+    };
+    st = t->execute(&ctx, out);
+    fly_cancel_destroy(&cancel);
+    fly_arena_destroy(&arena);
+    return st;
+}
 #endif
+
+typedef struct script_parallel_arg {
+    fly_agent_tool_t *tool;
+    const char       *src_json;
+    const char       *expect;
+    bool              ok;
+} script_parallel_arg_t;
+
+static void *run_script_parallel(void *p) {
+    script_parallel_arg_t *a = (script_parallel_arg_t *)p;
+    fly_tool_result_t r = {};
+    if (run_tool_helper(a->tool, a->src_json, &r) == FLY_OK && !r.is_error &&
+        r.content_len > 0 && r.content[0].as.text.text != nullptr &&
+        strstr(r.content[0].as.text.text, a->expect) != nullptr) {
+        a->ok = true;
+    }
+    fly_tool_result_free(&r);
+    return nullptr;
+}
 
 static void test_builtin_tools(void) {
     char tmp[128];
@@ -228,6 +271,7 @@ static void test_builtin_tools(void) {
     fly_agent_tool_t ts = fly_tool_script_make(&env);
     CHECK(tb.description != nullptr && strstr(tb.description, "timeout") != nullptr &&
           strstr(tb.description, "120") != nullptr && strstr(tb.description, "detached") != nullptr);
+    CHECK(strstr(tb.description, "/bin/sh") != nullptr && strstr(tb.description, "not bash") != nullptr);
     CHECK(ts.description != nullptr && strstr(ts.description, "timeout") != nullptr);
 
     fly_tool_result_t res = {};
@@ -279,6 +323,55 @@ static void test_builtin_tools(void) {
               strstr(res.content[0].as.text.text, "\"json\"") != nullptr);
         fly_tool_result_free(&res);
         remove(sp);
+    }
+
+    /* script source + args */
+    CHECK(run_tool_helper(&ts,
+        "{\"source\":\"#include <stdio.h>\\nint main(int c,char**v){printf(\\\"arg=%s\\\\n\\\",c>1?v[1]:\\\"\\\");return 0;}\\n\","
+        "\"args\":[\"hello_script\"]}", &res) == FLY_OK);
+    CHECK(!res.is_error && strstr(res.content[0].as.text.text, "arg=hello_script") != nullptr);
+    fly_tool_result_free(&res);
+
+    /* script output is capped like bash and the outer result stays valid JSON */
+    CHECK(run_tool_helper(&ts,
+        "{\"source\":\"#include <stdio.h>\\nint main(void){for(int i=0;i<4000;i++)puts(\\\"line_of_output\\\");return 0;}\\n\"}", &res) == FLY_OK);
+    CHECK(!res.is_error && strstr(res.content[0].as.text.text, "Output truncated") != nullptr);
+    {
+        fly_arena_t pa;
+        fly_arena_init(&pa, 4096u);
+        fly_json_t *parsed = nullptr;
+        char json_err[64];
+        CHECK(fly_json_parse(&pa, res.content[0].as.text.text, strlen(res.content[0].as.text.text), &parsed, json_err, sizeof(json_err)) == FLY_OK);
+        CHECK(parsed != nullptr && parsed->kind == FLY_JSON_OBJECT);
+        fly_arena_destroy(&pa);
+    }
+    fly_tool_result_free(&res);
+
+    /* parallel script calls must not share temporary source or binary paths */
+    {
+        script_parallel_arg_t pa[2] = {
+            { .tool = &ts, .expect = "parallel_A",
+              .src_json = "{\"source\":\"#include <stdio.h>\\nint main(void){puts(\\\"parallel_A\\\");return 0;}\\n\"}" },
+            { .tool = &ts, .expect = "parallel_B",
+              .src_json = "{\"source\":\"#include <stdio.h>\\nint main(void){puts(\\\"parallel_B\\\");return 0;}\\n\"}" },
+        };
+        pthread_t th[2];
+        for (int i = 0; i < 2; i++) CHECK(pthread_create(&th[i], nullptr, run_script_parallel, &pa[i]) == 0);
+        for (int i = 0; i < 2; i++) CHECK(pthread_join(th[i], nullptr) == 0);
+        CHECK(pa[0].ok && pa[1].ok);
+    }
+
+    /* SDK headers missing (no fly/script.h next to cwd or the binary): clear build hint, no compiler call. */
+    {
+        char saved_cwd[1024];
+        CHECK(getcwd(saved_cwd, sizeof(saved_cwd)) != nullptr);
+        CHECK(chdir(tmp) == 0);
+        CHECK(run_tool_helper(&ts, "{\"source\":\"#include \\\"fly/script.h\\\"\\nint main(void){return 0;}\\n\"}", &res) == FLY_OK);
+        CHECK(res.is_error && res.content_len > 0 && res.content[0].as.text.text != nullptr);
+        CHECK(strstr(res.content[0].as.text.text, "not found") != nullptr);
+        CHECK(strstr(res.content[0].as.text.text, "make script-lib") != nullptr);
+        fly_tool_result_free(&res);
+        CHECK(chdir(saved_cwd) == 0);
     }
 
 #ifdef __APPLE__
@@ -345,6 +438,48 @@ static void test_builtin_tools(void) {
     fly_tool_result_free(&res);
     fly_cancel_destroy(&rc);
     fly_arena_destroy(&ra);
+
+    /* script: same sandbox, same approval path, for both runtime reads and #include reads at compile time. */
+    static const char script_read[] =
+        "{\"source\":\"#include <stdio.h>\\nint main(void){FILE*f=fopen(\\\"../../.ssh/id_x\\\",\\\"r\\\");"
+        "if(!f){perror(\\\"fopen\\\");return 1;}int c=fgetc(f);fclose(f);printf(\\\"got=%c\\\\n\\\",c);return 0;}\\n\"}";
+    char leak_path[256];
+    snprintf(leak_path, sizeof(leak_path), "%s/.ssh/leak.h", home);
+    {
+        FILE *lf = fopen(leak_path, "wb");
+        CHECK(lf != nullptr);
+        fputs("#define LEAK \"leaked_secret\"\n", lf);
+        fclose(lf);
+    }
+    char script_include[1024];
+    snprintf(script_include, sizeof(script_include),
+             "{\"source\":\"#include \\\"%s\\\"\\n#include <stdio.h>\\n"
+             "int main(void){puts(LEAK);return 0;}\\n\"}", leak_path);
+    snprintf(proj, sizeof(proj), "%s/p/sub", home);
+    env.cwd = proj;
+    env.ask_unconfined = nullptr;
+
+    CHECK(run_tool_sandboxed(&ts, script_read, &res) == FLY_OK);
+    CHECK(res.is_error && strstr(res.content[0].as.text.text, "sandbox_allowed") != nullptr);
+    fly_tool_result_free(&res);
+
+    CHECK(run_tool_sandboxed(&ts, script_include, &res) == FLY_OK);
+    CHECK(res.is_error && strstr(res.content[0].as.text.text, "sandbox_allowed") != nullptr);
+    CHECK(strstr(res.content[0].as.text.text, "leaked_secret") == nullptr);
+    fly_tool_result_free(&res);
+
+    env.ask_unconfined = say_yes;
+    env.tls_ctx_owner = &asked;
+    asked = 0;
+    CHECK(run_tool_sandboxed(&ts, script_read, &res) == FLY_OK);
+    CHECK(asked == 1 && !res.is_error && strstr(res.content[0].as.text.text, "got=k") != nullptr);
+    fly_tool_result_free(&res);
+
+    asked = 0;
+    CHECK(run_tool_sandboxed(&ts, script_include, &res) == FLY_OK);
+    CHECK(asked == 1 && !res.is_error && strstr(res.content[0].as.text.text, "leaked_secret") != nullptr);
+    fly_tool_result_free(&res);
+
     CHECK(setenv("HOME", old_home, 1) == 0);
     }
 #endif
